@@ -28,6 +28,8 @@ from typing import Dict, List, Optional, Set, Tuple
 import aiohttp
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from link_inspector import inspect_links, URL_RE
+from urllib.parse import urljoin
 
 load_dotenv(override=True)
 
@@ -86,7 +88,7 @@ TG_PUBLIC_CHANNELS = list(
     dict.fromkeys(
         [
             c.strip().lstrip("@")
-            for c in (_raw_tg + "," + DEFAULT_TG_CHANNELS).split(",")
+            for c in _raw_tg.split(",")
             if c.strip() and c.strip().lstrip("@").lower() not in BANNED_HR_CHANNELS
         ]
     )
@@ -99,7 +101,7 @@ REDDIT_SUBREDDITS = list(
     dict.fromkeys(
         [
             s.strip()
-            for s in (_raw_subs + "," + DEFAULT_SUBREDDITS).split(",")
+            for s in _raw_subs.split(",")
             if s.strip() and s.strip().lower() != "ethdev"
         ]
     )
@@ -307,6 +309,17 @@ class LeadItem:
     contact: str
     badges: List[str] = field(default_factory=list)
     fit_percent: int = 0
+    context: str = ""
+
+
+# Требуем именно подтверждения способа оплаты, а не просто тематики Web3.
+PAYMENT_CONTEXT = r"(?:pay(?:ment|ing|s|able)?|paid|compensation|reward|budget|оплат\w*|плат[её]ж\w*|плачу|заплачу|вознагражден\w*|бюджет|расч[её]т\w*)"
+COIN = r"(?:usdt|usdc|btc|bitcoin|eth|ethereum|sol|solana|crypto(?:currency)?|крипт\w*|биткоин\w*)"
+CRYPTO_PAYMENT = re.compile(rf"(?:{PAYMENT_CONTEXT}[^.\n]{{0,60}}\b{COIN}\b|\b{COIN}\b[^.\n]{{0,40}}{PAYMENT_CONTEXT}|\d+(?:[.,]\d+)?\s*(?:usdt|usdc|btc|eth|sol)\b)", re.I)
+FIAT_ONLY = re.compile(r"(?:только|исключительно|only)\s*(?:в\s+|in\s+)?(?:руб\w*|рубл\w*|р₽|usd|eur|dollars?|euros?|fiat)|(?:оплат\w*|плат[её]ж\w*|плачу|budget|payment|paid|pay)\s*(?:только\s+|only\s+)?(?:в\s+|in\s+|by\s+|via\s+|:|[-—])*\s*(?:руб\w*|рубл\w*|₽|rub\b|rur\b|rubles?\b|roubles?\b|fiat\b|bank\s+transfer|банковск\w*\s+перевод)", re.I)
+NO_CRYPTO = re.compile(r"(?:no|not|without|не|без)\s+(?:accept\w*\s+|оплат\w*\s+|плат[её]ж\w*\s+)?(?:crypto|cryptocurrency|usdt|usdc|крипт\w*)", re.I)
+NO_NEED = re.compile(r"(?:не\s+(?:нужен|нужна|ищем|требуется)\s+(?:нам\s+)?(?:сайт|лендинг|веб[ -]?сайт)|(?:do\s+not|don't|dont|no\s+longer)\s+(?:need|want|looking\s+for)\s+(?:a\s+)?(?:website|site|landing))", re.I)
+EXTRA_STOP = re.compile(r"(?:в\s+(?:нашу\s+)?команду|join\s+(?:our\s+|the\s+)?team|video\s+editor|photo\s*shop(?:per)?|монтаж[её]р|фотошопер|созвон\s+обязателен|mandatory\s+calls?)", re.I)
 
 
 def evaluate_website_lead(
@@ -321,6 +334,9 @@ def evaluate_website_lead(
     lower_with_urls = f"{lower}\n{extra_urls_str.lower()}"
 
     if len(combined) < 25 or len(combined) > 4000:
+        return False, 0, []
+
+    if not CRYPTO_PAYMENT.search(combined) or FIAT_ONLY.search(combined) or NO_CRYPTO.search(combined) or NO_NEED.search(combined) or EXTRA_STOP.search(combined):
         return False, 0, []
 
     # ===== ЗАЩИТА №1: ЖЁСТКИЙ СТОП (продавцы, HR, Германия, команды, GetCourse) =====
@@ -350,7 +366,7 @@ def evaluate_website_lead(
 
     # Мусор не по сайтам (фото/видео/полиграфия/3D/стикеры)
     for junk in NON_WEBSITE_JUNK_PATTERNS:
-        if re.search(junk, lower) and not re.search(r"\bframer\b|фреймер", lower):
+        if re.search(junk, lower):
             return False, -15, []
 
     has_crypto = any(re.search(p, lower) for p in CRYPTO_PATTERNS)
@@ -367,7 +383,7 @@ def evaluate_website_lead(
         return False, 0, []
 
     fit = 60 + (len(website_hits) * 8) + (len(buyer_hits) * 6)
-    badges: List[str] = ["🌐 НУЖЕН САЙТ"]
+    badges: List[str] = ["🌐 НУЖЕН САЙТ", "💰 ОПЛАТА В КРИПТЕ УКАЗАНА"]
 
     if re.search(r"\bframer\b|фреймер", lower):
         fit += 30
@@ -385,6 +401,73 @@ def evaluate_website_lead(
         badges.append("💵 ЕСТЬ БЮДЖЕТ")
 
     return True, min(fit, 99), badges
+
+
+async def inspect_public_context(session: aiohttp.ClientSession, platform: str, handle: str) -> Tuple[bool, str, List[str]]:
+    """Ограниченная проверка публичного профиля; отсутствие данных не означает отсутствие сайта."""
+    if not re.fullmatch(r"[A-Za-z0-9_]{3,32}", handle):
+        return True, "Профиль не удалось проверить.", []
+    if platform == "reddit":
+        url = "https://arctic-shift.photon-reddit.com/api/posts/search?" + urllib.parse.urlencode({"author": handle, "limit": 10, "sort": "desc"})
+    else:
+        url = f"https://t.me/s/{handle}"
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=10), headers={"User-Agent": "Mozilla/5.0"}) as resp:
+            if resp.status != 200:
+                return True, "Публичный профиль недоступен; наличие сайта не проверено.", []
+            if platform == "reddit":
+                data = await resp.json()
+                posts = data.get("data", [])[:10]
+                text = "\n".join(str(p.get("title", "")) + " " + str(p.get("selftext", "")) for p in posts)
+                links = re.findall(r"https?://[^\s<>\"')]+", text)
+            else:
+                soup = BeautifulSoup(await resp.text(errors="ignore"), "html.parser")
+                sections = soup.select(".tgme_channel_info_description, .tgme_widget_message_text")[:11]
+                if not sections:
+                    # У обычных пользователей /s/ не показывает био; пробуем публичную карточку.
+                    async with session.get(f"https://t.me/{handle}", timeout=aiohttp.ClientTimeout(total=10), headers={"User-Agent": "Mozilla/5.0"}) as profile:
+                        if profile.status == 200:
+                            soup = BeautifulSoup(await profile.text(errors="ignore"), "html.parser")
+                            sections = soup.select(".tgme_page_description")
+                text = "\n".join(x.get_text(" ", strip=True) for x in sections)
+                links = [a.get("href", "") for x in sections for a in x.find_all("a", href=True)]
+                links += re.findall(r"https?://[^\s<>\"')]+", text)
+            if not text.strip() and not links:
+                return True, "Публичные данные профиля недоступны; наличие сайта не проверено.", []
+            if NO_NEED.search(text):
+                return False, "В публичных материалах указано, что сайт не нужен.", []
+            external = []
+            for link in links:
+                parsed = urllib.parse.urlsplit(link)
+                host = (parsed.hostname or "").lower()
+                if parsed.scheme in ("http", "https") and host and not any(host == h or host.endswith("." + h) for h in ("reddit.com", "t.me", "telegram.me", "twitter.com", "x.com")):
+                    external.append(link)
+            if external:
+                return True, "В профиле или публикациях обнаружены внешние ссылки.", external
+            return True, "Просмотрены доступные публичные данные профиля; сайт не обнаружен, но его отсутствие не подтверждено.", []
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
+        return True, "Публичный профиль недоступен; наличие сайта не проверено.", []
+
+
+async def describe_link_inspection(links: List[str]) -> str:
+    if not links:
+        return "Ссылок для проверки не найдено."
+    try:
+        sites, attempted, failed, remaining = await inspect_links(list(dict.fromkeys(links)))
+    except (OSError, ValueError, aiohttp.ClientError, asyncio.TimeoutError):
+        return "Проверка ссылок недоступна; наличие сайта не установлено."
+    if sites:
+        url, title, state = sites[0]
+        result = f"Открыта внешняя страница: {url[:180]}" + (f" ({title[:80]})" if title else "") + f"; {state}. Связь с заказчиком и назначение страницы не подтверждены."
+    else:
+        result = "Подтверждённый сайт не найден; это не доказывает его отсутствие."
+    if failed:
+        result += f" Недоступных страниц: {failed}."
+    if remaining:
+        result += " Проверка ограничена по глубине и числу страниц."
+    if not attempted:
+        result += " Безопасных публичных ссылок для перехода не было."
+    return result
 
 
 # =====================================================================
@@ -723,9 +806,12 @@ def format_telegram_html(lead: LeadItem) -> str:
 
     header_lines = [
         f"<b>{html.escape(badges_str)}</b>",
-        f"🎯 <b>Насколько это конкретно подходит:</b> {html.escape(fit_str)} — {html.escape(reasons)}",
+        f"🎯 <b>Оценка по правилам: {html.escape(fit_str)}</b> — {html.escape(reasons)}",
         f"📡 <b>Источник:</b> {html.escape(lead.source)}",
     ]
+
+    if lead.context:
+        header_lines.append(f"🔎 <b>Дополнительная проверка:</b> {html.escape(lead.context)}")
 
     # Показываем заголовок только если он отдельный и не дублирует начало текста
     title_clean = lead.title.strip()
@@ -749,11 +835,11 @@ def format_telegram_html(lead: LeadItem) -> str:
     return "\n\n".join(parts)
 
 
-async def send_telegram_alert(session: aiohttp.ClientSession, lead: LeadItem, dry_run: bool = False) -> None:
+async def send_telegram_alert(session: aiohttp.ClientSession, lead: LeadItem, dry_run: bool = False) -> bool:
     if dry_run or not BOT_TOKEN or not OWNER_CHAT_ID:
         print("\n" + "=" * 74)
         print(f"[Lead Finder] {' · '.join(lead.badges)}")
-        print(f"Насколько это конкретно подходит : {describe_fit(lead.fit_percent)} — {_concrete_reasons(lead)}")
+        print(f"Оценка по правилам : {describe_fit(lead.fit_percent)} — {_concrete_reasons(lead)}")
         print(f"Источник           : {lead.source}")
         if lead.title:
             print(f"Заголовок          : {smart_trim(lead.title, 200)}")
@@ -761,7 +847,7 @@ async def send_telegram_alert(session: aiohttp.ClientSession, lead: LeadItem, dr
         print(f"Контакт            : {lead.contact}")
         print(f"Ссылка             : {lead.url}")
         print("=" * 74)
-        return
+        return False
 
     api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
@@ -771,22 +857,26 @@ async def send_telegram_alert(session: aiohttp.ClientSession, lead: LeadItem, dr
         "disable_web_page_preview": True,
     }
     try:
-        async with session.post(api_url, json=payload, timeout=15) as resp:
-            if resp.status == 429:
-                await asyncio.sleep(3.5)
-                await session.post(api_url, json=payload, timeout=15)
-            elif resp.status != 200:
-                err = await resp.text()
-                log.warning("Ошибка отправки в Telegram (%s): %s", resp.status, err[:200])
+        for attempt in range(2):
+            async with session.post(api_url, json=payload, timeout=15) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    return bool(data.get("ok"))
+                if resp.status == 429 and attempt == 0:
+                    await asyncio.sleep(3.5)
+                    continue
+                log.warning("Ошибка отправки в Telegram (%s)", resp.status)
+                return False
     except Exception as exc:
-        log.warning("Сбой отправки в Telegram: %s", exc)
+        log.warning("Сбой отправки в Telegram (%s).", type(exc).__name__)
+    return False
 
 
 # =====================================================================
 # ПОТОК 1: REDDIT (20 САБРЕДДИТОВ + ПОИСК, РАБОТАЕТ В РФ)
 # =====================================================================
 
-async def fetch_reddit_arcticshift(session: aiohttp.ClientSession) -> Tuple[int, List[LeadItem]]:
+async def fetch_reddit_arcticshift(session: aiohttp.ClientSession, store=None) -> Tuple[int, List[LeadItem]]:
     sem = asyncio.Semaphore(4)
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)).timestamp()
@@ -798,18 +888,7 @@ async def fetch_reddit_arcticshift(session: aiohttp.ClientSession) -> Tuple[int,
     ]
     # Доп. поиск по высокодоходным парам (сабреддит, ключевое слово) — ловит
     # заявки, утонувшие в общей ленте. Больше пар = шире охват.
-    keyword_queries = [
-        ("forhire", "website"), ("forhire", "landing"), ("forhire", "framer"),
-        ("forhire", "web"), ("forhire", "design"),
-        ("DesignJobs", "website"), ("DesignJobs", "landing"), ("DesignJobs", "framer"),
-        ("HireADesigner", "website"), ("HireADesigner", "landing"),
-        ("slavelabour", "website"), ("freelance_forhire", "website"),
-        ("freelance", "website"), ("freelance", "landing"),
-        ("framer", "website"), ("web_design", "website"), ("webdev", "landing"),
-        ("solana", "website"), ("CryptoCurrency", "website"), ("Web3", "website"),
-        ("startups", "landing"), ("Entrepreneur", "website"), ("smallbusiness", "website"),
-        ("ecommerce", "website"), ("Shopify", "website"), ("marketing", "landing"),
-    ]
+    keyword_queries = []
     for sub, kw in keyword_queries:
         urls.append(
             f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&after={after_ts}&query={kw}&limit=40&sort=desc"
@@ -843,6 +922,8 @@ async def fetch_reddit_arcticshift(session: aiohttp.ClientSession) -> Tuple[int,
             if not pid or pid in seen_post_ids:
                 continue
             seen_post_ids.add(pid)
+            if store and store.is_seen(f"reddit:{pid}"):
+                continue
             scanned += 1
 
             created_utc = float(post.get("created_utc") or 0)
@@ -878,12 +959,17 @@ async def fetch_reddit_arcticshift(session: aiohttp.ClientSession) -> Tuple[int,
             if not is_match:
                 continue
 
+            context_ok, context, profile_links = await inspect_public_context(session, "reddit", author)
+            if not context_ok:
+                continue
+            context += " " + await describe_link_inspection(URL_RE.findall(selftext) + profile_links)
             permalink = str(post.get("permalink") or f"/r/{subreddit}/comments/{pid}/")
             post_url = f"https://www.reddit.com{permalink}"
             dm_url = f"https://www.reddit.com/message/compose/?to={author}"
 
             leads.append(
                 LeadItem(
+                    context=context,
                     uid=f"reddit:{pid}",
                     source=f"Reddit (r/{subreddit})",
                     title=title,
@@ -1086,13 +1172,13 @@ def _split_digest_blocks(full_text: str) -> List[str]:
     return [full_text]
 
 
-async def fetch_public_tg_channels(session: aiohttp.ClientSession) -> Tuple[int, List[LeadItem]]:
+async def fetch_public_tg_channels(session: aiohttp.ClientSession, store=None) -> Tuple[int, List[LeadItem]]:
     sem = asyncio.Semaphore(12)
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
     cutoff_dt = datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)
 
     # Расширенный пул поисковых фраз: ловим заявки на сайты/лендинги по-русски и по-английски
-    TG_SEARCH_TERMS = ["лендинг", "framer", "landing", "сайт", "website"]
+    TG_SEARCH_TERMS = []
 
     tasks_urls: List[Tuple[str, str]] = []
     for ch in TG_PUBLIC_CHANNELS:
@@ -1165,6 +1251,9 @@ async def fetch_public_tg_channels(session: aiohttp.ClientSession) -> Tuple[int,
 
             blocks = _split_digest_blocks(raw_text)
             for idx, block in enumerate(blocks):
+                sub_uid = f"tgweb:{post_slug}:{idx}" if len(blocks) > 1 else f"tgweb:{post_slug}"
+                if store and store.is_seen(sub_uid):
+                    continue
                 # Для одиночного поста проверяем также все вшитые ссылки (чтобы поймать скрытые ссылки на hh.ru!)
                 urls_for_check = " ".join(all_hrefs) if len(blocks) == 1 else block
                 is_match, fit, badges = evaluate_website_lead(block, extra_urls_str=urls_for_check)
@@ -1183,6 +1272,14 @@ async def fetch_public_tg_channels(session: aiohttp.ClientSession) -> Tuple[int,
                 extra_links = [lnk for lnk in candidate_links if lnk.rstrip("/").lower() not in mention_urls]
                 contacts_out = [f"{m} (https://t.me/{m.lstrip('@')})" for m in mentions[:2]] + extra_links[:2]
 
+                context = "Профиль заказчика не определён; наличие сайта не проверено."
+                profile_links = []
+                if mentions:
+                    context_ok, context, profile_links = await inspect_public_context(session, "telegram", mentions[0].lstrip("@"))
+                    if not context_ok:
+                        continue
+
+                context += " " + await describe_link_inspection(extra_links + profile_links)
                 contact_str = " | ".join(dict.fromkeys(contacts_out)) if contacts_out else f"Внутри поста: {post_url}"
                 clean_block = re.sub(r"^\d{1,2}\.\s*", "", block.strip())
                 sub_uid = f"tgweb:{post_slug}:{idx}" if len(blocks) > 1 else f"tgweb:{post_slug}"
@@ -1190,6 +1287,7 @@ async def fetch_public_tg_channels(session: aiohttp.ClientSession) -> Tuple[int,
                 # У ТГ-поста нет отдельного заголовка — передаём title="", чтобы не дублировать первую фразу дважды!
                 leads.append(
                     LeadItem(
+                        context=context,
                         uid=sub_uid,
                         source=f"Telegram (@{ch})",
                         title="",
@@ -1208,7 +1306,7 @@ async def fetch_public_tg_channels(session: aiohttp.ClientSession) -> Tuple[int,
 # ПОТОК 4: КРИПТО-ФРИЛАНС БИРЖИ (LaborX USDT + Superteam Earn USDC)
 # =====================================================================
 
-async def fetch_web3_freelance_boards(session: aiohttp.ClientSession) -> Tuple[int, List[LeadItem]]:
+async def fetch_web3_freelance_boards(session: aiohttp.ClientSession, store=None) -> Tuple[int, List[LeadItem]]:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
     leads: List[LeadItem] = []
     scanned = 0
@@ -1245,6 +1343,8 @@ async def fetch_web3_freelance_boards(session: aiohttp.ClientSession) -> Tuple[i
             if not title or title.lower() == "see details" or href in seen_lx:
                 continue
             seen_lx.add(href)
+            if store and store.is_seen(f"laborx:{href}"):
+                continue
             scanned += 1
 
             card = a.find_parent(lambda tag: tag.name == "div" and len(tag.get_text(" ", strip=True)) > len(title) + 30)
@@ -1252,20 +1352,35 @@ async def fetch_web3_freelance_boards(session: aiohttp.ClientSession) -> Tuple[i
             if re.search(r"\b202[1-5]\b", card_text) and "2026" not in card_text:
                 continue
 
+            # Карточка часто неполная: проверяем полное описание, не предполагая
+            # криптооплату только потому, что это криптобиржа.
+            full_url = f"https://laborx.com{href}"
+            if not re.search(r"website|landing|framer|сайт|лендинг", title + " " + card_text, re.I):
+                continue
+            detail_html = await _fetch_lx(full_url)
+            if not detail_html:
+                continue
+            detail_soup = BeautifulSoup(detail_html, "html.parser")
+            for tag in detail_soup(["script", "style", "nav", "footer", "header"]):
+                tag.decompose()
+            main = detail_soup.select_one("main, article, [class*=job-description], [class*=jobDescription]")
+            if not main:
+                continue
+            detail = main.get_text(" ", strip=True)
             is_match, fit, badges = evaluate_website_lead(
-                card_text, title=title, is_english_source=True, force_buyer=True
+                detail, title=title, is_english_source=True, force_buyer=True
             )
             if not is_match:
                 continue
-            if "💎 CRYPTO/WEB3" not in badges:
-                badges.insert(0, "💎 ОПЛАТА В КРИПТЕ")
-            full_url = f"https://laborx.com{href}"
+            detail_links = [urljoin(full_url, a["href"]) for a in main.find_all("a", href=True)]
+            context = "Проверено публичное описание заказа; профиль заказчика не проверен. " + await describe_link_inspection(detail_links)
             leads.append(
                 LeadItem(
+                    context=context,
                     uid=f"laborx:{href}",
                     source="LaborX (Crypto Freelance)",
                     title=title,
-                    body=card_text,
+                    body=detail,
                     url=full_url,
                     contact=full_url,
                     badges=badges,
@@ -1273,34 +1388,7 @@ async def fetch_web3_freelance_boards(session: aiohttp.ClientSession) -> Tuple[i
                 )
             )
 
-    try:
-        async with session.get("https://earn.superteam.fun/api/listings/", headers=headers, timeout=12) as sr:
-            if sr.status == 200:
-                st_items = await sr.json()
-                scanned += len(st_items)
-                for it in st_items:
-                    title = str(it.get("title") or "").strip()
-                    slug = str(it.get("slug") or "").strip()
-                    reward = it.get("rewardAmount")
-                    token = it.get("token", "USDC")
-                    ltype = it.get("type", "bounty")
-                    if not re.search(r"\b(?:website|landing|framer|web\s+design|site\s+redesign)\b", title.lower()):
-                        continue
-                    url = f"https://earn.superteam.fun/listings/{ltype}/{slug}/"
-                    leads.append(
-                        LeadItem(
-                            uid=f"superteam:{slug}",
-                            source="Superteam Earn (Solana USDC)",
-                            title=f"{title} ({reward} {token})",
-                            body=f"Открытый Web3-заказ/баунти на дизайн сайта без созвонов. Вознаграждение: {reward} {token}.",
-                            url=url,
-                            contact=url,
-                            badges=["💎 SOLANA/USDC", "🌐 НУЖЕН САЙТ"],
-                            fit_percent=94,
-                        )
-                    )
-    except Exception:
-        pass
+    # Superteam отключён: прежний код выдумывал валюту и отсутствие созвонов.
 
     return scanned, leads
 
@@ -1308,6 +1396,9 @@ async def fetch_web3_freelance_boards(session: aiohttp.ClientSession) -> Tuple[i
 # =====================================================================
 # РАБОЧИЕ ЦИКЛЫ LEAD FINDER
 # =====================================================================
+
+_dispatch_lock = asyncio.Lock()
+
 
 async def dispatch_leads(
     session: aiohttp.ClientSession,
@@ -1319,14 +1410,14 @@ async def dispatch_leads(
 ) -> None:
     new_count = 0
     for lead in matched_leads:
-        if not store.is_seen(lead.uid):
-            store.mark_seen(lead.uid)
-            await send_telegram_alert(session, lead)
-            new_count += 1
-            await asyncio.sleep(0.8)
+        async with _dispatch_lock:
+            if not store.is_seen(lead.uid):
+                if await send_telegram_alert(session, lead):
+                    store.mark_seen(lead.uid)
+                    new_count += 1
+                await asyncio.sleep(0.8)
 
-    already = len(matched_leads) - new_count
-    extra = f" (ранее уже присылал: {already})" if already > 0 else ""
+    extra = ""
     log.info(
         "%s: проверено %d шт. за %.1f сек -> подошло: %d | НОВЫХ отправлено: %d%s",
         label,
@@ -1341,7 +1432,7 @@ async def dispatch_leads(
 async def poll_reddit_loop(session: aiohttp.ClientSession, store: SeenStore) -> None:
     while True:
         t0 = time.perf_counter()
-        sc, ld = await fetch_reddit_arcticshift(session)
+        sc, ld = await fetch_reddit_arcticshift(session, store)
         await dispatch_leads(session, store, f"Reddit ({len(REDDIT_SUBREDDITS)} сабреддитов)", sc, ld, time.perf_counter() - t0)
         await asyncio.sleep(REDDIT_POLL_SECONDS)
 
@@ -1357,7 +1448,7 @@ async def poll_no_website_loop(session: aiohttp.ClientSession, store: SeenStore)
 async def poll_tg_loop(session: aiohttp.ClientSession, store: SeenStore) -> None:
     while True:
         t0 = time.perf_counter()
-        sc, ld = await fetch_public_tg_channels(session)
+        sc, ld = await fetch_public_tg_channels(session, store)
         await dispatch_leads(session, store, f"Фриланс-ТГ ({len(TG_PUBLIC_CHANNELS)} каналов + поиск)", sc, ld, time.perf_counter() - t0)
         await asyncio.sleep(TG_WEB_POLL_SECONDS)
 
@@ -1365,7 +1456,7 @@ async def poll_tg_loop(session: aiohttp.ClientSession, store: SeenStore) -> None
 async def poll_boards_loop(session: aiohttp.ClientSession, store: SeenStore) -> None:
     while True:
         t0 = time.perf_counter()
-        sc, ld = await fetch_web3_freelance_boards(session)
+        sc, ld = await fetch_web3_freelance_boards(session, store)
         await dispatch_leads(session, store, "Крипто-биржи (LaborX + Superteam)", sc, ld, time.perf_counter() - t0)
         await asyncio.sleep(WEB3_BOARDS_POLL_SECONDS)
 
@@ -1373,9 +1464,23 @@ async def poll_boards_loop(session: aiohttp.ClientSession, store: SeenStore) -> 
 async def run_self_test() -> None:
     print("Запускаю проверку Lead Finder...\n")
     async with aiohttp.ClientSession() as session:
+        async def probe(label: str, url: str) -> None:
+            try:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as response:
+                    print(f"{label}: HTTP {response.status}" + (" (источник недоступен)" if response.status != 200 else " (ответ получен; содержимое будет проверено ниже)"))
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                print(f"{label}: соединение не удалось — 0 найденных объявлений не означает, что их нет.")
+        checks = []
+        if ENABLE_REDDIT and REDDIT_SUBREDDITS:
+            checks.append(probe("Reddit / Arctic Shift", "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=" + urllib.parse.quote(REDDIT_SUBREDDITS[0]) + "&limit=1"))
+        if ENABLE_TG_WEB and TG_PUBLIC_CHANNELS:
+            checks.append(probe("Публичный Telegram", "https://t.me/s/" + urllib.parse.quote(TG_PUBLIC_CHANNELS[0])))
+        if ENABLE_WEB3_BOARDS:
+            checks.append(probe("LaborX", "https://laborx.com/jobs"))
+        await asyncio.gather(*checks)
         (rd_sc, rd_l), (nw_sc, nw_l), (tg_sc, tg_l), (wb_sc, wb_l) = await asyncio.gather(
             fetch_reddit_arcticshift(session),
-            fetch_crypto_projects_without_website(session),
+            asyncio.sleep(0, result=(0, [])),
             fetch_public_tg_channels(session),
             fetch_web3_freelance_boards(session),
         )
@@ -1391,8 +1496,22 @@ async def main() -> None:
 
     parser = argparse.ArgumentParser(description="Lead Finder — поиск клиентов на веб-сайты")
     parser.add_argument("--test", action="store_true", help="Тестовый прогон в консоль")
+    parser.add_argument("--check-telegram", action="store_true", help="Отправить одно явно помеченное тестовое сообщение")
     parser.add_argument("--reset", action="store_true", help="Очистить seen_leads.db и прислать актуальные заявки в новом виде")
     args = parser.parse_args()
+
+    if args.check_telegram:
+        if not BOT_TOKEN or not OWNER_CHAT_ID:
+            log.error("Заполните BOT_TOKEN и OWNER_CHAT_ID в .env.")
+            sys.exit(1)
+        async with aiohttp.ClientSession() as session:
+            test_lead = LeadItem("test", "ТЕСТ, НЕ ЛИД", "Проверка Telegram", "Это тестовое сообщение, искать заказчика не нужно.", "https://telegram.org", "Тест", fit_percent=0)
+            delivered = await send_telegram_alert(session, test_lead)
+        if not delivered:
+            log.error("Тестовое сообщение не отправлено. Проверьте настройки и доступ к Telegram.")
+            sys.exit(1)
+        print("Telegram подтвердил отправку тестового сообщения. Проверьте чат.")
+        return
 
     if args.test:
         await run_self_test()
@@ -1413,7 +1532,7 @@ async def main() -> None:
         if ENABLE_REDDIT:
             tasks.append(asyncio.create_task(poll_reddit_loop(session, store)))
         if ENABLE_NO_WEBSITE_HUNTER:
-            tasks.append(asyncio.create_task(poll_no_website_loop(session, store)))
+            log.info("Поиск проектов без подтверждённого заказа и оплаты отключён строгим фильтром.")
         if ENABLE_TG_WEB:
             tasks.append(asyncio.create_task(poll_tg_loop(session, store)))
         if ENABLE_WEB3_BOARDS:
