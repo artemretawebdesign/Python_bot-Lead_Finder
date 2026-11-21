@@ -80,5 +80,71 @@ class LinkInspectionTests(unittest.IsolatedAsyncioTestCase):
             await resolver.close()
 
 
+class DiagnosticsTests(unittest.TestCase):
+    def test_reasons_are_first_failure_and_strict(self):
+        from collections import Counter
+        stats = Counter()
+        bot.evaluate_website_lead("Looking for someone to build a website for a crypto project. Budget 200 USD.", stats=stats)
+        self.assertEqual(stats["криптооплата не подтверждена"], 1)
+        bot.evaluate_website_lead("Looking for someone to build a website. Payment 200 USDT, join our team.", stats=stats)
+        self.assertEqual(stats["стоп-условия / нерелевантная задача"], 1)
+
+    def test_rejected_cache_only_reuses_identical_content_and_expires(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = bot.SeenStore(Path(directory) / 'db')
+            with patch.object(bot.time, 'monotonic', return_value=100):
+                store.cache_rejection('id', 'text')
+                self.assertTrue(store.rejected_recently('id', 'text'))
+                self.assertFalse(store.rejected_recently('id', 'edited'))
+            with patch.object(bot.time, 'monotonic', return_value=1001):
+                self.assertFalse(store.rejected_recently('id', 'text'))
+            store.conn.close()
+
+    def test_structured_job_currency_is_not_guessed_from_usd(self):
+        import json
+        job = {"@type": "JobPosting", "title": "Build landing page", "description": "Need someone to build a landing page for our project.", "datePosted": "2026-11-21", "baseSalary": {"currency": "USD"}}
+        source = '<script type="application/ld+json">' + json.dumps(job) + '</script>'
+        self.assertIsNone(bot.jobposting_from_html(source, "Other job"))
+        result = bot.jobposting_from_html(source, job['title'])
+        self.assertEqual(bot.structured_crypto_currency(result), '')
+        self.assertFalse(bot.evaluate_website_lead(job['description'], title=job['title'], force_buyer=True)[0])
+        job['baseSalary']['currency'] = 'USDT'
+        self.assertEqual(bot.structured_crypto_currency(job), 'USDT')
+        self.assertTrue(bot.evaluate_website_lead(job['description'], title=job['title'], force_buyer=True, payment_evidence='USDT')[0])
+        self.assertFalse(bot.evaluate_website_lead(job['description'] + ' No crypto payment.', title=job['title'], force_buyer=True, payment_evidence='USDT')[0])
+
+
+class SourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cryptotask_requires_active_one_time_and_crypto_payment(self):
+        import json
+        from datetime import datetime, timezone
+        date = datetime.now(timezone.utc)
+        title = "Build website"
+        path = "/en/tasks/build-website/123"
+        listing = f'<a href="{path}">{title}</a>'
+        class Response:
+            status = 200
+            def __init__(self, content): self.content = content
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            async def text(self, **kwargs): return self.content
+        class Session:
+            def __init__(self, body): self.body = body
+            def get(self, url, **kwargs):
+                return Response(listing if url.endswith('/en/tasks/') else self.body)
+        def page(payment, status='Accepting applications', kind='One Time'):
+            job = {'@type': 'JobPosting', 'title': title, 'description': 'Looking for someone to build a website. ' + payment}
+            return f'<script type="application/ld+json">{json.dumps(job)}</script><p>Posted on {date.strftime("%b %d, %Y")} STATUS {status} TYPE {kind}</p>'
+        with patch.object(bot, 'describe_link_inspection', new=AsyncMock(return_value='')):
+            _, leads = await bot.fetch_cryptotask(Session(page('Payment 200 USDT.')))
+            self.assertEqual(len(leads), 1)
+            _, leads = await bot.fetch_cryptotask(Session(page('Budget 200 USD.')))
+            self.assertEqual(leads, [])
+            _, leads = await bot.fetch_cryptotask(Session(page('Payment 200 USDT.', status='Filled')))
+            self.assertEqual(leads, [])
+            _, leads = await bot.fetch_cryptotask(Session(page('Payment 200 USDT.', kind='Full Time')))
+            self.assertEqual(leads, [])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -13,6 +13,9 @@ Lead Finder — Поиск клиентов на создание веб-сай�
 import argparse
 import asyncio
 import html
+import hashlib
+import json
+from collections import Counter
 import logging
 import os
 import re
@@ -93,7 +96,7 @@ TG_PUBLIC_CHANNELS = list(
         ]
     )
 )
-TG_WEB_POLL_SECONDS = int(os.getenv("TG_WEB_POLL_SECONDS", "120"))
+TG_WEB_POLL_SECONDS = max(60, int(os.getenv("TG_WEB_POLL_SECONDS", "60")))
 
 ENABLE_REDDIT = os.getenv("ENABLE_REDDIT", "true").lower() == "true"
 _raw_subs = os.getenv("REDDIT_SUBREDDITS", DEFAULT_SUBREDDITS)
@@ -106,13 +109,13 @@ REDDIT_SUBREDDITS = list(
         ]
     )
 )
-REDDIT_POLL_SECONDS = int(os.getenv("REDDIT_POLL_SECONDS", "150"))
+REDDIT_POLL_SECONDS = max(60, int(os.getenv("REDDIT_POLL_SECONDS", "60")))
 
 ENABLE_NO_WEBSITE_HUNTER = os.getenv("ENABLE_NO_WEBSITE_HUNTER", "true").lower() == "true"
 NO_WEBSITE_POLL_SECONDS = int(os.getenv("NO_WEBSITE_POLL_SECONDS", "600"))
 
 ENABLE_WEB3_BOARDS = os.getenv("ENABLE_WEB3_BOARDS", "true").lower() == "true"
-WEB3_BOARDS_POLL_SECONDS = int(os.getenv("WEB3_BOARDS_POLL_SECONDS", "240"))
+WEB3_BOARDS_POLL_SECONDS = max(60, int(os.getenv("WEB3_BOARDS_POLL_SECONDS", "60")))
 
 
 # =====================================================================
@@ -328,16 +331,27 @@ def evaluate_website_lead(
     extra_urls_str: str = "",
     is_english_source: bool = False,
     force_buyer: bool = False,
+    payment_evidence: str = "",
+    stats: Optional[Counter] = None,
 ) -> Tuple[bool, int, List[str]]:
+    def reject(reason: str, score: int = 0):
+        if stats is not None:
+            stats[reason] += 1
+        return False, score, []
+
     combined = f"{title}\n{text}".strip()
     lower = combined.lower()
     lower_with_urls = f"{lower}\n{extra_urls_str.lower()}"
 
     if len(combined) < 25 or len(combined) > 4000:
-        return False, 0, []
+        return reject("неполный или слишком длинный текст")
 
-    if not CRYPTO_PAYMENT.search(combined) or FIAT_ONLY.search(combined) or NO_CRYPTO.search(combined) or NO_NEED.search(combined) or EXTRA_STOP.search(combined):
-        return False, 0, []
+    if FIAT_ONLY.search(combined) or NO_CRYPTO.search(combined):
+        return reject("криптооплата отклонена или указана другая оплата")
+    if NO_NEED.search(combined) or EXTRA_STOP.search(combined):
+        return reject("стоп-условия / нерелевантная задача")
+    if not CRYPTO_PAYMENT.search(combined) and not payment_evidence:
+        return reject("криптооплата не подтверждена")
 
     # ===== ЗАЩИТА №1: ЖЁСТКИЙ СТОП (продавцы, HR, Германия, команды, GetCourse) =====
     for pat_group in (
@@ -347,40 +361,40 @@ def evaluate_website_lead(
         TEAM_ONGOING_HR_STOP_PATTERNS,
     ):
         if any(re.search(pat, lower_with_urls) for pat in pat_group):
-            return False, -100, []
+            return reject("стоп-условия: продавец, вакансия или команда", -100)
 
     # ===== ЗАЩИТА №2: НЕ-ПОКУПАТЕЛЬСКИЙ ИНТЕНТ =====
     # «протестируй продукт», «просто интересуюсь для себя», советы/вопросы без
     # заказа, отзывы/обзоры, розыгрыши, когда сами нанимают, маркетплейс.
     if any(re.search(pat, lower_with_urls) for pat in NON_BUYER_INTENT_PATTERNS):
-        return False, -100, []
+        return reject("нет намерения заказать", -100)
 
     # ===== ЗАЩИТА №3: должен быть РЕАЛЬНЫЙ ЗАКАЗ / ПОТРЕБНОСТЬ в сайте =====
     website_hits = [p for p in STRICT_WEBSITE_PATTERNS if re.search(p, lower)]
     if not website_hits:
-        return False, 0, []
+        return reject("не найден запрос на сайт")
 
     buyer_hits = [p for p in STRICT_BUYER_PATTERNS if re.search(p, lower)]
     if not force_buyer and not buyer_hits:
-        return False, 0, []
+        return reject("не найден заказчик")
 
     # Мусор не по сайтам (фото/видео/полиграфия/3D/стикеры)
     for junk in NON_WEBSITE_JUNK_PATTERNS:
         if re.search(junk, lower):
-            return False, -15, []
+            return reject("нерелевантная специализация", -15)
 
     has_crypto = any(re.search(p, lower) for p in CRYPTO_PATTERNS)
     if STRICT_CRYPTO_KEYWORDS_ONLY and not has_crypto:
-        return False, 0, []
+        return reject("неподходящий формат проекта")
 
     if re.search(r"битрикс|bitrix|1с\b|натяжка\s+на\s+wp|php\b|laravel", lower) and not has_crypto:
-        return False, 0, []
+        return reject("неподходящий формат проекта")
     if re.search(r"одних\s+лендингов\s+недостаточно", lower):
-        return False, 0, []
+        return reject("неподходящий формат проекта")
     if re.search(r"\btilda\b|тильд[аеуыой]", lower) and not re.search(
         r"framer|фреймер|webflow|крипт|web3|любой\s+конструктор", lower
     ):
-        return False, 0, []
+        return reject("неподходящий формат проекта")
 
     fit = 60 + (len(website_hits) * 8) + (len(buyer_hits) * 6)
     badges: List[str] = ["🌐 НУЖЕН САЙТ", "💰 ОПЛАТА В КРИПТЕ УКАЗАНА"]
@@ -400,6 +414,8 @@ def evaluate_website_lead(
         fit += 10
         badges.append("💵 ЕСТЬ БЮДЖЕТ")
 
+    if stats is not None:
+        stats["прошли фильтр"] += 1
     return True, min(fit, 99), badges
 
 
@@ -741,6 +757,7 @@ async def discover_hidden_website(
 
 class SeenStore:
     def __init__(self, db_path: Path):
+        self.rejected_cache = {}
         self.conn = sqlite3.connect(str(db_path))
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS seen (uid TEXT PRIMARY KEY, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
@@ -755,7 +772,18 @@ class SeenStore:
         self.conn.execute("INSERT OR IGNORE INTO seen (uid) VALUES (?)", (uid,))
         self.conn.commit()
 
+    def rejected_recently(self, uid: str, text: str) -> bool:
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        value = self.rejected_cache.get(uid)
+        return bool(value and value[0] == digest and time.monotonic() - value[1] < 900)
+
+    def cache_rejection(self, uid: str, text: str) -> None:
+        if len(self.rejected_cache) >= 20000:
+            self.rejected_cache.clear()
+        self.rejected_cache[uid] = (hashlib.sha256(text.encode("utf-8")).hexdigest(), time.monotonic())
+
     def reset(self) -> None:
+        self.rejected_cache.clear()
         self.conn.execute("DELETE FROM seen")
         self.conn.commit()
 
@@ -867,6 +895,10 @@ async def send_telegram_alert(session: aiohttp.ClientSession, lead: LeadItem, dr
                     continue
                 log.warning("Ошибка отправки в Telegram (%s)", resp.status)
                 return False
+    except aiohttp.ClientConnectorCertificateError:
+        log.warning("Ошибка TLS-сертификата при соединении с Telegram API. Проверьте сертификаты и настройки сети.")
+    except aiohttp.ClientConnectorError:
+        log.warning("Нет соединения с api.telegram.org (DNS или сеть). Проверьте доступ к Telegram API, VPN/прокси и файрвол.")
     except Exception as exc:
         log.warning("Сбой отправки в Telegram (%s).", type(exc).__name__)
     return False
@@ -876,7 +908,7 @@ async def send_telegram_alert(session: aiohttp.ClientSession, lead: LeadItem, dr
 # ПОТОК 1: REDDIT (20 САБРЕДДИТОВ + ПОИСК, РАБОТАЕТ В РФ)
 # =====================================================================
 
-async def fetch_reddit_arcticshift(session: aiohttp.ClientSession, store=None) -> Tuple[int, List[LeadItem]]:
+async def fetch_reddit_arcticshift(session: aiohttp.ClientSession, store=None, stats=None) -> Tuple[int, List[LeadItem]]:
     sem = asyncio.Semaphore(4)
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)).timestamp()
@@ -911,6 +943,7 @@ async def fetch_reddit_arcticshift(session: aiohttp.ClientSession, store=None) -
             return []
 
     batches = await asyncio.gather(*(get_json(u) for u in urls))
+    if stats is not None and not any(batches): stats["пустые ответы или ошибки источников"] += 1
     seen_post_ids: Set[str] = set()
     scanned = 0
     leads: List[LeadItem] = []
@@ -923,6 +956,7 @@ async def fetch_reddit_arcticshift(session: aiohttp.ClientSession, store=None) -
                 continue
             seen_post_ids.add(pid)
             if store and store.is_seen(f"reddit:{pid}"):
+                if stats is not None: stats["уже отправлено"] += 1
                 continue
             scanned += 1
 
@@ -953,10 +987,16 @@ async def fetch_reddit_arcticshift(session: aiohttp.ClientSession, store=None) -
                 ):
                     continue
 
+            fingerprint = full_title + "\n" + selftext
+            uid = f"reddit:{pid}"
+            if store and store.rejected_recently(uid, fingerprint):
+                if stats is not None: stats["неизменённые отклонённые"] += 1
+                continue
             is_match, fit, badges = evaluate_website_lead(
-                selftext, title=full_title, is_english_source=True
+                selftext, title=full_title, is_english_source=True, stats=stats
             )
             if not is_match:
+                if store: store.cache_rejection(uid, fingerprint)
                 continue
 
             context_ok, context, profile_links = await inspect_public_context(session, "reddit", author)
@@ -1172,7 +1212,7 @@ def _split_digest_blocks(full_text: str) -> List[str]:
     return [full_text]
 
 
-async def fetch_public_tg_channels(session: aiohttp.ClientSession, store=None) -> Tuple[int, List[LeadItem]]:
+async def fetch_public_tg_channels(session: aiohttp.ClientSession, store=None, stats=None) -> Tuple[int, List[LeadItem]]:
     sem = asyncio.Semaphore(12)
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
     cutoff_dt = datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)
@@ -1197,6 +1237,7 @@ async def fetch_public_tg_channels(session: aiohttp.ClientSession, store=None) -
                 return ch, ""
 
     pages = await asyncio.gather(*(fetch_page(ch, u) for ch, u in tasks_urls))
+    if stats is not None: stats["каналы без ответа"] += sum(not page for _, page in pages)
     seen_posts: Set[str] = set()
     scanned = 0
     leads: List[LeadItem] = []
@@ -1253,11 +1294,17 @@ async def fetch_public_tg_channels(session: aiohttp.ClientSession, store=None) -
             for idx, block in enumerate(blocks):
                 sub_uid = f"tgweb:{post_slug}:{idx}" if len(blocks) > 1 else f"tgweb:{post_slug}"
                 if store and store.is_seen(sub_uid):
+                    if stats is not None: stats["уже отправлено"] += 1
                     continue
                 # Для одиночного поста проверяем также все вшитые ссылки (чтобы поймать скрытые ссылки на hh.ru!)
                 urls_for_check = " ".join(all_hrefs) if len(blocks) == 1 else block
-                is_match, fit, badges = evaluate_website_lead(block, extra_urls_str=urls_for_check)
+                fingerprint = block + "\n" + urls_for_check
+                if store and store.rejected_recently(sub_uid, fingerprint):
+                    if stats is not None: stats["неизменённые отклонённые"] += 1
+                    continue
+                is_match, fit, badges = evaluate_website_lead(block, extra_urls_str=urls_for_check, stats=stats)
                 if not is_match:
+                    if store: store.cache_rejection(sub_uid, fingerprint)
                     continue
 
                 post_url = f"https://t.me/{post_slug}"
@@ -1306,7 +1353,59 @@ async def fetch_public_tg_channels(session: aiohttp.ClientSession, store=None) -
 # ПОТОК 4: КРИПТО-ФРИЛАНС БИРЖИ (LaborX USDT + Superteam Earn USDC)
 # =====================================================================
 
-async def fetch_web3_freelance_boards(session: aiohttp.ClientSession, store=None) -> Tuple[int, List[LeadItem]]:
+def jobposting_from_html(source: str, expected_title: str) -> Optional[dict]:
+    """Use only the page's own JobPosting, never generic site text or recommendations."""
+    soup = BeautifulSoup(source, "html.parser")
+    def objects(value):
+        if isinstance(value, list):
+            for item in value:
+                yield from objects(item)
+        elif isinstance(value, dict):
+            yield value
+            if "@graph" in value:
+                yield from objects(value["@graph"])
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(script.string or script.get_text())
+        except (ValueError, TypeError):
+            continue
+        for job in objects(data):
+            kind = job.get("@type", "")
+            if (kind == "JobPosting" or isinstance(kind, list) and "JobPosting" in kind) and str(job.get("title", "")).strip().casefold() == expected_title.strip().casefold():
+                return job
+    return None
+
+
+def structured_crypto_currency(job: dict) -> str:
+    # A USD valuation does not establish a crypto payment method.
+    # Only salary currency fields naming a specific asset are accepted.
+    for field in ("baseSalary", "estimatedSalary"):
+        value = job.get(field)
+        if isinstance(value, dict):
+            token = str(value.get("currency") or "").upper().strip()
+            if token in {"USDT", "USDC", "BTC", "ETH", "SOL"}:
+                return token
+    return ""
+
+
+def recent_job(job: dict) -> bool:
+    try:
+        posted = datetime.fromisoformat(str(job.get("datePosted", "")).replace("Z", "+00:00"))
+        if posted.tzinfo is None:
+            posted = posted.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        if posted < now - timedelta(days=MAX_POST_AGE_DAYS) or posted > now + timedelta(days=1):
+            return False
+        if job.get("validThrough"):
+            expires = datetime.fromisoformat(str(job["validThrough"]).replace("Z", "+00:00"))
+            if expires.tzinfo is None: expires = expires.replace(tzinfo=timezone.utc)
+            if expires < now: return False
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+async def fetch_web3_freelance_boards(session: aiohttp.ClientSession, store=None, stats=None) -> Tuple[int, List[LeadItem]]:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
     leads: List[LeadItem] = []
     scanned = 0
@@ -1333,6 +1432,7 @@ async def fetch_web3_freelance_boards(session: aiohttp.ClientSession, store=None
             return None
 
     lx_pages = await asyncio.gather(*(_fetch_lx(u) for u in lx_urls))
+    if stats is not None: stats["страницы списка недоступны"] += sum(not page for page in lx_pages)
     for phtml in lx_pages:
         if not phtml:
             continue
@@ -1344,36 +1444,47 @@ async def fetch_web3_freelance_boards(session: aiohttp.ClientSession, store=None
                 continue
             seen_lx.add(href)
             if store and store.is_seen(f"laborx:{href}"):
+                if stats is not None: stats["уже отправлено"] += 1
                 continue
             scanned += 1
 
             card = a.find_parent(lambda tag: tag.name == "div" and len(tag.get_text(" ", strip=True)) > len(title) + 30)
             card_text = card.get_text(" ", strip=True) if card else title
-            if re.search(r"\b202[1-5]\b", card_text) and "2026" not in card_text:
-                continue
-
-            # Карточка часто неполная: проверяем полное описание, не предполагая
-            # криптооплату только потому, что это криптобиржа.
             full_url = f"https://laborx.com{href}"
             if not re.search(r"website|landing|framer|сайт|лендинг", title + " " + card_text, re.I):
+                if stats is not None: stats["нет признака сайта в карточке"] += 1
+                continue
+            uid = f"laborx:{href}"
+            if store and store.rejected_recently(uid, card_text):
+                if stats is not None: stats["неизменённые отклонённые"] += 1
                 continue
             detail_html = await _fetch_lx(full_url)
             if not detail_html:
+                if stats is not None: stats["страница заказа недоступна"] += 1
+                continue
+            job = jobposting_from_html(detail_html, title)
+            if not job or not recent_job(job):
+                if stats is not None: stats["нет надёжных данных или заказ устарел"] += 1
+                if store: store.cache_rejection(uid, card_text)
                 continue
             detail_soup = BeautifulSoup(detail_html, "html.parser")
-            for tag in detail_soup(["script", "style", "nav", "footer", "header"]):
-                tag.decompose()
-            main = detail_soup.select_one("main, article, [class*=job-description], [class*=jobDescription]")
-            if not main:
+            primary_text = detail_soup.get_text(" ", strip=True).split("More Jobs like this")[0]
+            if re.search(r"\b(?:archived|closed|filled|expired)\b", primary_text, re.I):
+                if stats is not None: stats["заказ закрыт"] += 1
+                if store: store.cache_rejection(uid, card_text)
                 continue
-            detail = main.get_text(" ", strip=True)
+            detail = BeautifulSoup(str(job.get("description") or ""), "html.parser").get_text(" ", strip=True)
+            currency = structured_crypto_currency(job)
             is_match, fit, badges = evaluate_website_lead(
-                detail, title=title, is_english_source=True, force_buyer=True
+                detail, title=title, is_english_source=True, force_buyer=True,
+                payment_evidence=currency, stats=stats
             )
             if not is_match:
+                if store: store.cache_rejection(uid, card_text)
                 continue
-            detail_links = [urljoin(full_url, a["href"]) for a in main.find_all("a", href=True)]
-            context = "Проверено публичное описание заказа; профиль заказчика не проверен. " + await describe_link_inspection(detail_links)
+            detail_links = URL_RE.findall(detail)
+            evidence = f"Валюта в данных объявления: {currency}. " if currency else "Криптооплата указана в тексте объявления. "
+            context = evidence + "Профиль заказчика не проверен. " + await describe_link_inspection(detail_links)
             leads.append(
                 LeadItem(
                     context=context,
@@ -1391,6 +1502,77 @@ async def fetch_web3_freelance_boards(session: aiohttp.ClientSession, store=None
     # Superteam отключён: прежний код выдумывал валюту и отсутствие созвонов.
 
     return scanned, leads
+
+
+async def fetch_cryptotask(session: aiohttp.ClientSession, store=None, stats=None) -> Tuple[int, List[LeadItem]]:
+    """Only public one-time listings with confirmed currency in the listing itself."""
+    base = "https://www.cryptotask.org"
+    try:
+        async with session.get(base + "/en/tasks/", timeout=aiohttp.ClientTimeout(total=15), headers={"User-Agent": "Mozilla/5.0"}) as response:
+            if response.status != 200:
+                if stats is not None: stats["список недоступен"] += 1
+                return 0, []
+            soup = BeautifulSoup(await response.text(errors="ignore"), "html.parser")
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        if stats is not None: stats["список недоступен"] += 1
+        return 0, []
+    candidates = []
+    known = set()
+    for a in soup.select("a[href]"):
+        path = urllib.parse.urlsplit(a.get("href", "")).path
+        if not re.fullmatch(r"/en/tasks/[a-zA-Z0-9-]+/\d+/?", path):
+            continue
+        title = a.get_text(" ", strip=True)
+        if path in known or not re.search(r"website|landing|framer|web\s+design", title, re.I):
+            continue
+        known.add(path)
+        candidates.append((path, title))
+    leads = []
+    for path, title in candidates[:20]:
+        uid = "cryptotask:" + path.rstrip("/")
+        if store and store.is_seen(uid):
+            continue
+        if store and store.rejected_recently(uid, title):
+            if stats is not None: stats["неизменённые отклонённые"] += 1
+            continue
+        try:
+            async with session.get(base + path, timeout=aiohttp.ClientTimeout(total=15), headers={"User-Agent": "Mozilla/5.0"}) as response:
+                if response.status != 200:
+                    if stats is not None: stats["страница заказа недоступна"] += 1
+                    continue
+                source = await response.text(errors="ignore")
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            if stats is not None: stats["страница заказа недоступна"] += 1
+            continue
+        page = BeautifulSoup(source, "html.parser")
+        for tag in page(["script", "style", "nav", "footer", "header"]): tag.decompose()
+        text = page.get_text(" ", strip=True).split("Are you an employer?")[0]
+        if not re.search(r"STATUS\s+Accepting applications", text, re.I) or not re.search(r"TYPE\s+One Time", text, re.I):
+            if stats is not None: stats["статус или разовый формат не подтверждён"] += 1
+            if store: store.cache_rejection(uid, title)
+            continue
+        match = re.search(r"Posted on\s+([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})", text, re.I)
+        try:
+            posted = datetime.strptime(" ".join(match.groups()), "%b %d %Y").replace(tzinfo=timezone.utc) if match else None
+        except ValueError:
+            posted = None
+        if not posted or posted < datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS + 1) or posted > datetime.now(timezone.utc) + timedelta(days=1):
+            if stats is not None: stats["дата неизвестна или заказ устарел"] += 1
+            if store: store.cache_rejection(uid, title)
+            continue
+        job = jobposting_from_html(source, title)
+        description = BeautifulSoup(str(job.get("description", "")), "html.parser").get_text(" ", strip=True) if job else ""
+        if not description:
+            if stats is not None: stats["описание не извлечено"] += 1
+            continue
+        # USD display or merely being a crypto platform is not proof of crypto settlement.
+        is_match, fit, badges = evaluate_website_lead(description, title=title, force_buyer=True, stats=stats)
+        if not is_match:
+            if store: store.cache_rejection(uid, title)
+            continue
+        context = "Активный разовый заказ; криптооплата указана в описании. " + await describe_link_inspection(URL_RE.findall(description))
+        leads.append(LeadItem(uid, "CryptoTask", title, description, base + path, base + path, badges, fit, context))
+    return len(candidates), leads
 
 
 # =====================================================================
@@ -1429,10 +1611,18 @@ async def dispatch_leads(
     )
 
 
+def log_filter_stats(label: str, stats: Counter) -> None:
+    stats = +stats
+    if stats:
+        log.info("%s: причины предварительного отбора (первое сработавшее правило): %s", label, "; ".join(f"{k}: {v}" for k, v in stats.most_common()))
+
+
 async def poll_reddit_loop(session: aiohttp.ClientSession, store: SeenStore) -> None:
     while True:
         t0 = time.perf_counter()
-        sc, ld = await fetch_reddit_arcticshift(session, store)
+        stats = Counter()
+        sc, ld = await fetch_reddit_arcticshift(session, store, stats)
+        log_filter_stats("Reddit", stats)
         await dispatch_leads(session, store, f"Reddit ({len(REDDIT_SUBREDDITS)} сабреддитов)", sc, ld, time.perf_counter() - t0)
         await asyncio.sleep(REDDIT_POLL_SECONDS)
 
@@ -1448,16 +1638,30 @@ async def poll_no_website_loop(session: aiohttp.ClientSession, store: SeenStore)
 async def poll_tg_loop(session: aiohttp.ClientSession, store: SeenStore) -> None:
     while True:
         t0 = time.perf_counter()
-        sc, ld = await fetch_public_tg_channels(session, store)
-        await dispatch_leads(session, store, f"Фриланс-ТГ ({len(TG_PUBLIC_CHANNELS)} каналов + поиск)", sc, ld, time.perf_counter() - t0)
+        stats = Counter()
+        sc, ld = await fetch_public_tg_channels(session, store, stats)
+        log_filter_stats("Telegram", stats)
+        await dispatch_leads(session, store, f"Фриланс-ТГ ({len(TG_PUBLIC_CHANNELS)} каналов)", sc, ld, time.perf_counter() - t0)
         await asyncio.sleep(TG_WEB_POLL_SECONDS)
 
 
 async def poll_boards_loop(session: aiohttp.ClientSession, store: SeenStore) -> None:
     while True:
         t0 = time.perf_counter()
-        sc, ld = await fetch_web3_freelance_boards(session, store)
-        await dispatch_leads(session, store, "Крипто-биржи (LaborX + Superteam)", sc, ld, time.perf_counter() - t0)
+        stats = Counter()
+        sc, ld = await fetch_web3_freelance_boards(session, store, stats)
+        log_filter_stats("LaborX", stats)
+        await dispatch_leads(session, store, "LaborX", sc, ld, time.perf_counter() - t0)
+        await asyncio.sleep(WEB3_BOARDS_POLL_SECONDS)
+
+
+async def poll_cryptotask_loop(session: aiohttp.ClientSession, store: SeenStore) -> None:
+    while True:
+        t0 = time.perf_counter()
+        stats = Counter()
+        sc, ld = await fetch_cryptotask(session, store, stats)
+        log_filter_stats("CryptoTask", stats)
+        await dispatch_leads(session, store, "CryptoTask", sc, ld, time.perf_counter() - t0)
         await asyncio.sleep(WEB3_BOARDS_POLL_SECONDS)
 
 
@@ -1478,14 +1682,17 @@ async def run_self_test() -> None:
         if ENABLE_WEB3_BOARDS:
             checks.append(probe("LaborX", "https://laborx.com/jobs"))
         await asyncio.gather(*checks)
-        (rd_sc, rd_l), (nw_sc, nw_l), (tg_sc, tg_l), (wb_sc, wb_l) = await asyncio.gather(
-            fetch_reddit_arcticshift(session),
-            asyncio.sleep(0, result=(0, [])),
-            fetch_public_tg_channels(session),
-            fetch_web3_freelance_boards(session),
+        stats = {name: Counter() for name in ("Reddit", "Telegram", "LaborX", "CryptoTask")}
+        (rd_sc, rd_l), (tg_sc, tg_l), (wb_sc, wb_l), (ct_sc, ct_l) = await asyncio.gather(
+            fetch_reddit_arcticshift(session, stats=stats["Reddit"]) if ENABLE_REDDIT else asyncio.sleep(0, result=(0, [])),
+            fetch_public_tg_channels(session, stats=stats["Telegram"]) if ENABLE_TG_WEB else asyncio.sleep(0, result=(0, [])),
+            fetch_web3_freelance_boards(session, stats=stats["LaborX"]) if ENABLE_WEB3_BOARDS else asyncio.sleep(0, result=(0, [])),
+            fetch_cryptotask(session, stats=stats["CryptoTask"]) if ENABLE_WEB3_BOARDS else asyncio.sleep(0, result=(0, [])),
         )
-        print(f"Проверено всего: {rd_sc + nw_sc + tg_sc + wb_sc} | Найдено подходящих: {len(rd_l) + len(nw_l) + len(tg_l) + len(wb_l)}")
-        for item in (nw_l[:2] + tg_l[:2] + rd_l[:1]):
+        for name, counts in stats.items():
+            log_filter_stats(name, counts)
+        print(f"Проверено всего: {rd_sc + tg_sc + wb_sc + ct_sc} | Найдено подходящих: {len(rd_l) + len(tg_l) + len(wb_l) + len(ct_l)}")
+        for item in (tg_l[:2] + rd_l[:1] + wb_l[:2] + ct_l[:2]):
             print("\n--- ПРИМЕР КАРТОЧКИ В TELEGRAM ---")
             print(BeautifulSoup(format_telegram_html(item), "html.parser").get_text())
 
@@ -1501,6 +1708,9 @@ async def main() -> None:
     args = parser.parse_args()
 
     if args.check_telegram:
+        if OWNER_CHAT_ID and not re.fullmatch(r"-?\d+|@[A-Za-z0-9_]{5,}", OWNER_CHAT_ID):
+            log.error("OWNER_CHAT_ID должен содержать один ID (или @имя канала), без запятой. Секреты никому не отправляйте.")
+            sys.exit(1)
         if not BOT_TOKEN or not OWNER_CHAT_ID:
             log.error("Заполните BOT_TOKEN и OWNER_CHAT_ID в .env.")
             sys.exit(1)
@@ -1525,7 +1735,9 @@ async def main() -> None:
     if not BOT_TOKEN or not OWNER_CHAT_ID:
         log.warning("Lead Finder: в .env не заполнены BOT_TOKEN / OWNER_CHAT_ID — вывод идёт в консоль!")
     else:
-        log.info("Lead Finder запущен! Уведомления активны (Telegram ID: %s).", OWNER_CHAT_ID)
+        if not re.fullmatch(r"-?\d+|@[A-Za-z0-9_]{5,}", OWNER_CHAT_ID):
+            log.error("OWNER_CHAT_ID должен содержать один ID, без запятой. Уведомления могут не работать.")
+        log.info("Lead Finder запущен. Настройки уведомлений заданы; доставка не проверена.")
 
     async with aiohttp.ClientSession() as session:
         tasks = []
@@ -1537,6 +1749,7 @@ async def main() -> None:
             tasks.append(asyncio.create_task(poll_tg_loop(session, store)))
         if ENABLE_WEB3_BOARDS:
             tasks.append(asyncio.create_task(poll_boards_loop(session, store)))
+            tasks.append(asyncio.create_task(poll_cryptotask_loop(session, store)))
         await asyncio.gather(*tasks)
 
 
