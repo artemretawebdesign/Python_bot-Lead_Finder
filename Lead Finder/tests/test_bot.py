@@ -13,7 +13,6 @@ class FilterTests(unittest.TestCase):
         good = "Looking for a freelancer to build a website. Payment in USDT, 200 USDT."
         self.assertTrue(bot.evaluate_website_lead(good)[0])
         for text in [
-            "Looking for a freelancer to build a website for our crypto project. Budget 200 USD.",
             "Looking for a freelancer to build a website. Payment in rubles, no crypto.",
             "Looking for a freelancer to build a website. Payment 200 USDT, join our team.",
             "Looking for a freelancer to build a website. Payment 200 USDT, video editor required.",
@@ -84,8 +83,8 @@ class DiagnosticsTests(unittest.TestCase):
     def test_reasons_are_first_failure_and_strict(self):
         from collections import Counter
         stats = Counter()
-        bot.evaluate_website_lead("Looking for someone to build a website for a crypto project. Budget 200 USD.", stats=stats)
-        self.assertEqual(stats["криптооплата не подтверждена"], 1)
+        bot.evaluate_website_lead("Looking for someone to build a website for a cafe. Budget 200 USD.", stats=stats)
+        self.assertEqual(stats["не подтверждена криптооплата и не указана Web3-сфера"], 1)
         bot.evaluate_website_lead("Looking for someone to build a website. Payment 200 USDT, join our team.", stats=stats)
         self.assertEqual(stats["стоп-условия / нерелевантная задача"], 1)
 
@@ -144,6 +143,40 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(leads, [])
             _, leads = await bot.fetch_cryptotask(Session(page('Payment 200 USDT.', kind='Full Time')))
             self.assertEqual(leads, [])
+
+
+class ProspectTests(unittest.IsolatedAsyncioTestCase):
+    def test_web3_order_marks_payment_unknown(self):
+        match, score, badges = bot.evaluate_website_lead("Looking for someone to build a website for our Web3 project. Budget 200 USD.")
+        self.assertTrue(match)
+        self.assertLessEqual(score, 75)
+        self.assertIn("⚠️ ОПЛАТА КРИПТОЙ НЕ ПОДТВЕРЖДЕНА", badges)
+        self.assertFalse(bot.evaluate_website_lead("Looking for someone to build a website for our Web3 project. Payment only in rubles.")[0])
+        self.assertFalse(bot.evaluate_website_lead("Looking for someone to build a website for our Web3 project. No crypto payment.")[0])
+
+    async def test_dex_prospect_never_claims_confirmed_payment_or_need(self):
+        import time
+        from unittest.mock import patch, AsyncMock
+        from collections import Counter
+        address = '0x12345678901234567890'
+        profile = {'chainId': 'ethereum', 'tokenAddress': address, 'links': [{'url': 'https://x.com/exampleproject'}]}
+        pair = {'baseToken': {'address': address, 'name': 'Example', 'symbol': 'EX'}, 'pairCreatedAt': int(time.time() * 1000), 'liquidity': {'usd': 20000}, 'info': {}}
+        class Resp:
+            status = 200
+            def __init__(self, data): self.data = data
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            async def json(self): return self.data
+        class Session:
+            def get(self, url, **kw): return Resp([profile] if 'profiles/latest' in url else [pair])
+        with patch.object(bot, 'inspect_x_profile', new=AsyncMock(return_value=(True, 'Проверено публичное био X; посты X не проверены.', []))), patch.object(bot, 'inspect_links', new=AsyncMock(return_value=([], 0, 0, False))):
+            count, leads = await bot.fetch_web3_prospects(Session(), stats=Counter())
+        self.assertEqual(count, 1)
+        self.assertEqual(len(leads), 1)
+        self.assertEqual(leads[0].fit_percent, 0)
+        self.assertIn('НЕ подтверждены', leads[0].body)
+        self.assertIn('НЕ ПОДТВЕРЖДЕНА', ' '.join(leads[0].badges))
+        self.assertNotIn('Оценка по правилам: 0%', bot.format_telegram_html(leads[0]))
 
 
 if __name__ == '__main__':
