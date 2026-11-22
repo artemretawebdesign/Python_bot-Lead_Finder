@@ -1246,6 +1246,75 @@ def prospect_socials(urls: List[str]) -> List[Tuple[str, str, str]]:
     return list(dict.fromkeys(result))[:3]
 
 
+def parse_google_results(source: str) -> Optional[List[str]]:
+    """None means the response cannot be trusted (blocked or changed markup)."""
+    soup = BeautifulSoup(source, "html.parser")
+    text = soup.get_text(" ", strip=True).lower()
+    if any(marker in text for marker in ("unusual traffic", "our systems have detected", "подозрительный трафик", "verify you are human", "captcha")):
+        return None
+    urls = []
+    headings = soup.find_all("h3")
+    if not headings:
+        return None
+    for heading in headings:
+        a = heading.find_parent("a", href=True)
+        if not a:
+            continue
+        href = a["href"]
+        try:
+            parsed = urllib.parse.urlsplit(href)
+        except ValueError:
+            continue
+        if parsed.path == "/url":
+            href = (urllib.parse.parse_qs(parsed.query).get("q") or urllib.parse.parse_qs(parsed.query).get("url") or [""])[0]
+            try:
+                parsed = urllib.parse.urlsplit(href)
+            except ValueError:
+                continue
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if parsed.scheme in ("https", "http") and host and not belongs(host, {"google.com", "google.de", "googleusercontent.com"}):
+            urls.append(href)
+    return list(dict.fromkeys(urls)) or None
+
+
+async def google_search_project(session: aiohttp.ClientSession, name: str, symbol: str) -> Optional[List[str]]:
+    """Best-effort public Google request. No bypass when access is blocked."""
+    name = re.sub(r'[^\w\s-]', ' ', name, flags=re.UNICODE).strip()[:100]
+    symbol = re.sub(r'[^\w-]', '', symbol)[:20]
+    if len(name) < 3:
+        return None
+    query = f'"{name}" {symbol}'
+    try:
+        async with session.get("https://www.google.com/search", params={"q": query, "num": "10"},
+                               headers={"User-Agent": "Mozilla/5.0"}, timeout=aiohttp.ClientTimeout(total=10)) as response:
+            if response.status != 200:
+                return None
+            return parse_google_results(await response.text(errors="ignore"))
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        return None
+
+
+def google_conflicting_results(results: List[str], own_sites: List[str]) -> bool:
+    """Unknown non-aggregator domains make the identity too ambiguous to notify."""
+    ignored = {"dexscreener.com", "geckoterminal.com", "coinmarketcap.com", "coingecko.com", "pancakeswap.finance", "pancake.xyz", "bscscan.com", "etherscan.io", "solscan.io", "reddit.com", "x.com", "twitter.com", "t.me", "telegram.me", "youtube.com", "facebook.com", "instagram.com"}
+    own_hosts = set()
+    for url in own_sites:
+        try:
+            host = (urllib.parse.urlsplit(url).hostname or "").lower().removeprefix("www.")
+            if host:
+                own_hosts.add(host)
+        except ValueError:
+            pass
+    for url in results:
+        try:
+            host = (urllib.parse.urlsplit(url).hostname or "").lower().removeprefix("www.")
+        except ValueError:
+            return True
+        if host and not belongs(host, ignored) and not belongs(host, own_hosts):
+            return True
+    return False
+
+
 async def fetch_web3_prospects(session: aiohttp.ClientSession, store=None, stats=None) -> Tuple[int, List[LeadItem]]:
     """Cold prospects from recent token listings, not verified orders or payments."""
     try:
@@ -1263,6 +1332,7 @@ async def fetch_web3_prospects(session: aiohttp.ClientSession, store=None, stats
     output = []
     checked = 0
     seen = set()
+    google_requests = 0
     # Hard request and alert limits; no domain guessing, no download of files.
     for profile in profiles[:40]:
         if not isinstance(profile, dict):
@@ -1320,7 +1390,7 @@ async def fetch_web3_prospects(session: aiohttp.ClientSession, store=None, stats
             except ValueError:
                 continue
         findings = []
-        profile_verified = False
+        profile_verified = True
         skip = False
         for platform, handle, _ in socials:
             if platform == "telegram":
@@ -1331,8 +1401,8 @@ async def fetch_web3_prospects(session: aiohttp.ClientSession, store=None, stats
                 skip = True
                 break
             findings.append(info_text)
-            if "недоступ" not in info_text and "не удалось" not in info_text:
-                profile_verified = True
+            if "недоступ" in info_text or "не удалось" in info_text:
+                profile_verified = False
             external.extend(links)
         if skip:
             if stats is not None: stats["сайт не нужен по данным профиля"] += 1
@@ -1344,16 +1414,26 @@ async def fetch_web3_prospects(session: aiohttp.ClientSession, store=None, stats
         if any("заглушки" not in state for _, _, state in sites):
             if stats is not None: stats["найдена внешняя страница"] += 1
             continue
-        site_note = "Ссылки не указаны; наличие сайта не доказано и отсутствие не подтверждено."
-        if sites:
-            site_note = "Обнаружена страница с признаками заглушки: " + sites[0][0][:180]
-        elif external:
-            site_note = f"При проверке ссылок сайт не обнаружен; отсутствие не подтверждено. Недоступно страниц: {failed}."
-        if remaining:
-            site_note += " Проверка ссылок ограничена."
         base = pair.get("baseToken") or {}
         name = str(base.get("name") or "Токен")[:120]
         symbol = str(base.get("symbol") or "")[:30]
+        if google_requests >= 6:
+            if stats is not None: stats["лимит поиска Google за цикл"] += 1
+            break
+        google_requests += 1
+        results = await google_search_project(session, name, symbol)
+        if results is None:
+            if stats is not None: stats["Google недоступен или заблокирован"] += 1
+            continue
+        if google_conflicting_results(results, [u for u, _, _ in sites]):
+            if stats is not None: stats["есть другие возможные сайты / неоднозначное название"] += 1
+            continue
+        # Unknown site is not evidence of need. Only a known, reachable placeholder
+        # plus successful web search qualifies for a tentative cold prospect.
+        if not sites or failed or remaining:
+            if stats is not None: stats["недостаточно подтверждений о сайте"] += 1
+            continue
+        site_note = "На указанной странице обнаружены признаки заглушки: " + sites[0][0][:180] + ". Данные Google проверены, связь результата с проектом не гарантирована."
         url = f"https://dexscreener.com/{chain}/{address}"
         body = (f"Web3-проект {name} ({symbol}), свежий торговый пул; ликвидность ${liquidity:,.0f}. "
                 "Это холодный потенциальный клиент: заказа на сайт не обнаружено, потребность и готовность платить криптой НЕ подтверждены.\n" + site_note)

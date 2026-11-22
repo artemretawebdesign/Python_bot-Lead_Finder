@@ -169,7 +169,7 @@ class ProspectTests(unittest.IsolatedAsyncioTestCase):
             async def json(self): return self.data
         class Session:
             def get(self, url, **kw): return Resp([profile] if 'profiles/latest' in url else [pair])
-        with patch.object(bot, 'inspect_x_profile', new=AsyncMock(return_value=(True, 'Проверено публичное био X; посты X не проверены.', []))), patch.object(bot, 'inspect_links', new=AsyncMock(return_value=([], 0, 0, False))):
+        with patch.object(bot, 'inspect_x_profile', new=AsyncMock(return_value=(True, 'Проверено публичное био X; посты X не проверены.', []))), patch.object(bot, 'inspect_links', new=AsyncMock(return_value=([('https://example.com/', 'Example', 'есть признаки заглушки или разработки')], 1, 0, False))), patch.object(bot, 'google_search_project', new=AsyncMock(return_value=['https://example.com/'])):
             count, leads = await bot.fetch_web3_prospects(Session(), stats=Counter())
         self.assertEqual(count, 1)
         self.assertEqual(len(leads), 1)
@@ -177,6 +177,24 @@ class ProspectTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('НЕ подтверждены', leads[0].body)
         self.assertIn('НЕ ПОДТВЕРЖДЕНА', ' '.join(leads[0].badges))
         self.assertNotIn('Оценка по правилам: 0%', bot.format_telegram_html(leads[0]))
+        profile_mock = AsyncMock(return_value=(True, 'Проверено публичное био X; посты X не проверены.', []))
+        for found_sites, search in [([], ['https://example.com/']), ([('https://example.com/', 'Example', 'есть признаки заглушки или разработки')], None), ([('https://example.com/', 'Example', 'есть признаки заглушки или разработки')], ['https://anthropic.com/'])]:
+            with patch.object(bot, 'inspect_x_profile', new=profile_mock), patch.object(bot, 'inspect_links', new=AsyncMock(return_value=(found_sites, 1, 0, False))), patch.object(bot, 'google_search_project', new=AsyncMock(return_value=search)):
+                _, rejected = await bot.fetch_web3_prospects(Session(), stats=Counter())
+            self.assertEqual(rejected, [])
+
+
+class GoogleSearchTests(unittest.TestCase):
+    def test_parse_results_and_fail_closed(self):
+        self.assertIsNone(bot.parse_google_results('<h1>unusual traffic CAPTCHA</h1>'))
+        self.assertIsNone(bot.parse_google_results('<html>no recognised results</html>'))
+        page = '<a href="https://anthropic.com/"><h3>Anthropic</h3></a>'
+        self.assertEqual(bot.parse_google_results(page), ['https://anthropic.com/'])
+        self.assertTrue(bot.google_conflicting_results(['https://anthropic.com/'], ['https://example.org/']))
+        self.assertFalse(bot.google_conflicting_results(['https://example.org/', 'https://dexscreener.com/coin'], ['https://example.org/']))
+
+    def test_exact_name_does_not_assert_same_identity(self):
+        self.assertTrue(bot.google_conflicting_results(['https://anthropic.com/'], []))
 
 
 if __name__ == '__main__':
