@@ -76,7 +76,6 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OWNER_CHAT_ID = os.getenv("OWNER_CHAT_ID", "").strip()
 
 MAX_POST_AGE_DAYS = int(os.getenv("MAX_POST_AGE_DAYS", "7"))
-STRICT_CRYPTO_KEYWORDS_ONLY = os.getenv("STRICT_CRYPTO_KEYWORDS_ONLY", "false").lower() == "true"
 MIN_DEX_LIQUIDITY_USD = float(os.getenv("MIN_DEX_LIQUIDITY_USD", "10000"))
 
 BANNED_HR_CHANNELS = {
@@ -318,7 +317,11 @@ class LeadItem:
 # Требуем именно подтверждения способа оплаты, а не просто тематики Web3.
 PAYMENT_CONTEXT = r"(?:pay(?:ment|ing|s|able)?|paid|compensation|reward|budget|оплат\w*|плат[её]ж\w*|плачу|заплачу|вознагражден\w*|бюджет|расч[её]т\w*)"
 COIN = r"(?:usdt|usdc|btc|bitcoin|eth|ethereum|sol|solana|crypto(?:currency)?|крипт\w*|биткоин\w*)"
-CRYPTO_PAYMENT = re.compile(rf"(?:{PAYMENT_CONTEXT}[^.\n]{{0,60}}\b{COIN}\b|\b{COIN}\b[^.\n]{{0,40}}{PAYMENT_CONTEXT}|\d+(?:[.,]\d+)?\s*(?:usdt|usdc|btc|eth|sol)\b)", re.I)
+CRYPTO_PAYMENT = re.compile(
+    rf"(?:{PAYMENT_CONTEXT}\s*(?:[:—-]\s*)?(?:(?:is|will\s+be)\s+)?(?:in|with|via|by|в|в\s+виде)\s+(?:crypto(?:currency)?|крипт\w*|usdt|usdc|btc|eth|sol)\b"
+    rf"|(?:payment|paid|pay|оплат\w*)\s*(?:[:—-]\s*)?(?:crypto(?:currency)?|крипт\w*)\b(?!\s+(?:project|token))"
+    rf"|\d+(?:[.,]\d+)?\s*(?:usdt|usdc|btc|eth|sol)\b)", re.I
+)
 FIAT_ONLY = re.compile(r"(?:только|исключительно|only)\s*(?:в\s+|in\s+)?(?:руб\w*|рубл\w*|р₽|usd|eur|dollars?|euros?|fiat)|(?:оплат\w*|плат[её]ж\w*|плачу|budget|payment|paid|pay)\s*(?:только\s+|only\s+)?(?:в\s+|in\s+|by\s+|via\s+|:|[-—])*\s*(?:руб\w*|рубл\w*|₽|rub\b|rur\b|rubles?\b|roubles?\b|fiat\b|bank\s+transfer|банковск\w*\s+перевод)", re.I)
 FIAT_PAYMENT = re.compile(r"(?:оплат\w*|плачу|заплачу|payment|paid|pay)\s*(?:только\s+|only\s+)?(?:в\s+|in\s+|by\s+|via\s+|:|[-—])*\s*(?:usd\b|eur\b|dollars?\b|euros?\b|доллар\w*|евро\b)", re.I)
 NO_CRYPTO = re.compile(r"(?:no|not|without|не|без)\s+(?:accept\w*\s+|оплат\w*\s+|плат[её]ж\w*\s+)?(?:crypto|cryptocurrency|usdt|usdc|крипт\w*)", re.I)
@@ -353,8 +356,6 @@ def evaluate_website_lead(
         return reject("стоп-условия / нерелевантная задача")
     payment_confirmed = bool(CRYPTO_PAYMENT.search(combined) or payment_evidence)
     has_crypto = any(re.search(p, lower) for p in CRYPTO_PATTERNS)
-    if not payment_confirmed and not has_crypto:
-        return reject("не подтверждена криптооплата и не указана Web3-сфера")
 
     # ===== ЗАЩИТА №1: ЖЁСТКИЙ СТОП (продавцы, HR, Германия, команды, GetCourse) =====
     for pat_group in (
@@ -387,8 +388,6 @@ def evaluate_website_lead(
             return reject("нерелевантная специализация", -15)
 
     has_crypto = any(re.search(p, lower) for p in CRYPTO_PATTERNS)
-    if STRICT_CRYPTO_KEYWORDS_ONLY and not has_crypto:
-        return reject("неподходящий формат проекта")
 
     if re.search(r"битрикс|bitrix|1с\b|натяжка\s+на\s+wp|php\b|laravel", lower) and not has_crypto:
         return reject("неподходящий формат проекта")
@@ -418,7 +417,7 @@ def evaluate_website_lead(
         badges.append("💵 ЕСТЬ БЮДЖЕТ")
 
     if stats is not None:
-        stats["прошли фильтр"] += 1
+        stats["прошли: криптооплата указана" if payment_confirmed else "прошли: оплата не подтверждена"] += 1
     return True, min(fit, 99 if payment_confirmed else 75), badges
 
 
@@ -959,7 +958,7 @@ async def fetch_reddit_arcticshift(session: aiohttp.ClientSession, store=None, s
                 continue
             seen_post_ids.add(pid)
             if store and store.is_seen(f"reddit:{pid}"):
-                if stats is not None: stats["уже отправлено"] += 1
+                if stats is not None: stats["пропущено по истории"] += 1
                 continue
             scanned += 1
 
@@ -1343,7 +1342,7 @@ async def fetch_web3_prospects(session: aiohttp.ClientSession, store=None, stats
             continue
         uid = f"dex:{chain}:{address}"
         if uid in seen or (store and store.is_seen(uid)):
-            if stats is not None: stats["ранее отправлено"] += 1
+            if stats is not None: stats["пропущено по истории"] += 1
             continue
         seen.add(uid)
         checked += 1
@@ -1538,7 +1537,7 @@ async def fetch_public_tg_channels(session: aiohttp.ClientSession, store=None, s
             for idx, block in enumerate(blocks):
                 sub_uid = f"tgweb:{post_slug}:{idx}" if len(blocks) > 1 else f"tgweb:{post_slug}"
                 if store and store.is_seen(sub_uid):
-                    if stats is not None: stats["уже отправлено"] += 1
+                    if stats is not None: stats["пропущено по истории"] += 1
                     continue
                 # Для одиночного поста проверяем также все вшитые ссылки (чтобы поймать скрытые ссылки на hh.ru!)
                 urls_for_check = " ".join(all_hrefs) if len(blocks) == 1 else block
@@ -1688,7 +1687,7 @@ async def fetch_web3_freelance_boards(session: aiohttp.ClientSession, store=None
                 continue
             seen_lx.add(href)
             if store and store.is_seen(f"laborx:{href}"):
-                if stats is not None: stats["уже отправлено"] += 1
+                if stats is not None: stats["пропущено по истории"] += 1
                 continue
             scanned += 1
 
@@ -1727,7 +1726,7 @@ async def fetch_web3_freelance_boards(session: aiohttp.ClientSession, store=None
                 if store: store.cache_rejection(uid, card_text)
                 continue
             detail_links = URL_RE.findall(detail)
-            evidence = (f"Валюта в данных объявления: {currency}. " if currency else "Криптооплата указана в тексте объявления. " if CRYPTO_PAYMENT.search(detail) else "Оплата криптой не подтверждена; проект связан с Web3. ")
+            evidence = (f"Валюта в данных объявления: {currency}. " if currency else "Криптооплата указана в тексте объявления. " if CRYPTO_PAYMENT.search(detail) else "Оплата криптой не подтверждена; способ оплаты надо уточнить. ")
             context = evidence + "Профиль заказчика не проверен. " + await describe_link_inspection(detail_links)
             leads.append(
                 LeadItem(
@@ -1814,7 +1813,7 @@ async def fetch_cryptotask(session: aiohttp.ClientSession, store=None, stats=Non
         if not is_match:
             if store: store.cache_rejection(uid, title)
             continue
-        context = ("Активный разовый заказ; криптооплата указана в описании. " if CRYPTO_PAYMENT.search(description) else "Активный разовый Web3-заказ; криптооплата не подтверждена. ") + await describe_link_inspection(URL_RE.findall(description))
+        context = ("Активный разовый заказ; криптооплата указана в описании. " if CRYPTO_PAYMENT.search(description) else "Активный разовый заказ; криптооплата не подтверждена. ") + await describe_link_inspection(URL_RE.findall(description))
         leads.append(LeadItem(uid, "CryptoTask", title, description, base + path, base + path, badges, fit, context))
     return len(candidates), leads
 
@@ -1950,9 +1949,19 @@ async def main() -> None:
 
     parser = argparse.ArgumentParser(description="Lead Finder — поиск клиентов на веб-сайты")
     parser.add_argument("--test", action="store_true", help="Тестовый прогон в консоль")
+    parser.add_argument("--history-info", action="store_true", help="Показать количество и даты записей истории без их удаления")
     parser.add_argument("--check-telegram", action="store_true", help="Отправить одно явно помеченное тестовое сообщение")
     parser.add_argument("--reset", action="store_true", help="Очистить seen_leads.db и прислать актуальные заявки в новом виде")
     args = parser.parse_args()
+
+    if args.history_info:
+        if not DB_PATH.exists():
+            print("Файл истории отсутствует. Ничего не удалено.")
+            return
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            count, first, last = conn.execute("SELECT COUNT(*), MIN(created_at), MAX(created_at) FROM seen").fetchone()
+        print(f"Записей в локальной истории: {count}. Первая: {first or 'нет'}, последняя: {last or 'нет'}. История не изменена.")
+        return
 
     if args.check_telegram:
         if OWNER_CHAT_ID and not re.fullmatch(r"-?\d+|@[A-Za-z0-9_]{5,}", OWNER_CHAT_ID):

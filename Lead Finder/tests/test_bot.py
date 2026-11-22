@@ -21,6 +21,24 @@ class FilterTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(bot.evaluate_website_lead(text)[0])
 
+    def test_crypto_niche_does_not_falsely_prove_payment(self):
+        text = "Looking for someone to build a website. Budget $200 for crypto project."
+        match, _, badges = bot.evaluate_website_lead(text)
+        self.assertTrue(match)
+        self.assertIn("⚠️ ОПЛАТА КРИПТОЙ НЕ ПОДТВЕРЖДЕНА", badges)
+        self.assertNotIn("💰 ОПЛАТА В КРИПТЕ УКАЗАНА", badges)
+
+    def test_wrong_payments_and_tasks_rejected_outside_web3(self):
+        for text in (
+            "Looking for a freelancer to build a website for a cafe. Payment in USD.",
+            "Looking for a freelancer to build a website. Payment in rubles.",
+            "Looking for a freelancer to build a website. No crypto payment.",
+            "Looking for a freelancer to build a website. Join our team.",
+            "Looking for someone to build a website. Video editor required.",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(bot.evaluate_website_lead(text)[0])
+
     def test_format(self):
         lead = bot.LeadItem('x', 'Reddit', '', 'body', 'https://example.com', 'contact', fit_percent=80)
         output = bot.format_telegram_html(lead)
@@ -84,7 +102,7 @@ class DiagnosticsTests(unittest.TestCase):
         from collections import Counter
         stats = Counter()
         bot.evaluate_website_lead("Looking for someone to build a website for a cafe. Budget 200 USD.", stats=stats)
-        self.assertEqual(stats["не подтверждена криптооплата и не указана Web3-сфера"], 1)
+        self.assertEqual(stats["прошли: оплата не подтверждена"], 1)
         bot.evaluate_website_lead("Looking for someone to build a website. Payment 200 USDT, join our team.", stats=stats)
         self.assertEqual(stats["стоп-условия / нерелевантная задача"], 1)
 
@@ -106,7 +124,9 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIsNone(bot.jobposting_from_html(source, "Other job"))
         result = bot.jobposting_from_html(source, job['title'])
         self.assertEqual(bot.structured_crypto_currency(result), '')
-        self.assertFalse(bot.evaluate_website_lead(job['description'], title=job['title'], force_buyer=True)[0])
+        match, _, badges = bot.evaluate_website_lead(job['description'], title=job['title'], force_buyer=True)
+        self.assertTrue(match)
+        self.assertIn('⚠️ ОПЛАТА КРИПТОЙ НЕ ПОДТВЕРЖДЕНА', badges)
         job['baseSalary']['currency'] = 'USDT'
         self.assertEqual(bot.structured_crypto_currency(job), 'USDT')
         self.assertTrue(bot.evaluate_website_lead(job['description'], title=job['title'], force_buyer=True, payment_evidence='USDT')[0])
@@ -138,7 +158,9 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
             _, leads = await bot.fetch_cryptotask(Session(page('Payment 200 USDT.')))
             self.assertEqual(len(leads), 1)
             _, leads = await bot.fetch_cryptotask(Session(page('Budget 200 USD.')))
-            self.assertEqual(leads, [])
+            self.assertEqual(len(leads), 1)
+            self.assertIn('⚠️ ОПЛАТА КРИПТОЙ НЕ ПОДТВЕРЖДЕНА', leads[0].badges)
+            self.assertNotIn('Web3-заказ', leads[0].context)
             _, leads = await bot.fetch_cryptotask(Session(page('Payment 200 USDT.', status='Filled')))
             self.assertEqual(leads, [])
             _, leads = await bot.fetch_cryptotask(Session(page('Payment 200 USDT.', kind='Full Time')))
@@ -146,6 +168,12 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProspectTests(unittest.IsolatedAsyncioTestCase):
+    def test_non_web3_order_marks_payment_unknown(self):
+        match, score, badges = bot.evaluate_website_lead("Looking for someone to build a website for my cafe. Budget 200 USD.")
+        self.assertTrue(match)
+        self.assertIn("⚠️ ОПЛАТА КРИПТОЙ НЕ ПОДТВЕРЖДЕНА", badges)
+        self.assertFalse(any("CRYPTO/WEB3" in badge for badge in badges))
+
     def test_web3_order_marks_payment_unknown(self):
         match, score, badges = bot.evaluate_website_lead("Looking for someone to build a website for our Web3 project. Budget 200 USD.")
         self.assertTrue(match)
