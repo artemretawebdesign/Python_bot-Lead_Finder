@@ -16,6 +16,7 @@ import html
 import logging
 import os
 import re
+import socket
 import sqlite3
 import sys
 import time
@@ -112,6 +113,43 @@ NO_WEBSITE_POLL_SECONDS = int(os.getenv("NO_WEBSITE_POLL_SECONDS", "600"))
 ENABLE_WEB3_BOARDS = os.getenv("ENABLE_WEB3_BOARDS", "true").lower() == "true"
 WEB3_BOARDS_POLL_SECONDS = int(os.getenv("WEB3_BOARDS_POLL_SECONDS", "240"))
 
+# --- Настройки "охота за ранними лидами" -------------------------------
+# Искать заказы ещё и в комментариях Reddit (там часто пишут "I need a site…")
+ENABLE_REDDIT_COMMENTS = os.getenv("ENABLE_REDDIT_COMMENTS", "true").lower() == "true"
+
+# Сколько ТГ-каналов обрабатывать за один проход. Остальные — в следующих
+# циклах по кругу: 60 каналов × 6 запросов за раз гарантированно давали 429.
+TG_CHANNELS_PER_POLL = max(1, int(os.getenv("TG_CHANNELS_PER_POLL", "20")))
+_raw_tg_terms = os.getenv("TG_SEARCH_TERMS", "лендинг,framer,landing,сайт,website,redesign")
+TG_SEARCH_TERMS = [t.strip() for t in _raw_tg_terms.split(",") if t.strip()] or ["сайт"]
+
+# Не присылать «плохо проверенные» лиды, если домен не открывается,
+# но мы не доказали отсутствие сайта. true = вернуть старое (рискованное) поведение.
+ALLOW_UNVERIFIED_NO_SITE = os.getenv("ALLOW_UNVERIFIED_NO_SITE", "false").lower() == "true"
+
+# Порог «плохого сайта»: 3 = явно кривой/пустой/устаревший, 4 = осторожнее.
+BAD_SITE_MIN_SCORE = int(os.getenv("BAD_SITE_MIN_SCORE", "3"))
+
+# --- Профиль оффера: только общее, без конкретных чисел и сетей --------
+# Никаких цифр в тексте оффера: детали (бюджет, сроки, монеты и сети)
+# обсуждаются в переписке. Бот лишь отдаёт приоритет крипто-плательщикам.
+LEAD_OFFER = "Крипто-оплата · сайт/лендинг под ключ · только переписка, без созвонов"
+CRYPTO_PAYMENT_RE = re.compile(
+    r"\bcrypto(?:currency)?\b|крипт[оаеый]\w*|\busdt\b|\busdc\b|tether|"
+    r"\bbtc\b|\beth\b|\bsol\b|\bton\b|token\s+payment|"
+    r"оплат\w*\s+(?:в|через)\s+(?:крипт|токен\w*)|pay(?:ment|ing)?\s+(?:in|with)\s+(?:crypto|tokens?)",
+    re.I,
+)
+NON_CRYPTO_PAYMENT_RE = re.compile(
+    r"no\s+crypto|без\s+крипты|fiat\s+only|only\s+fiat|только\s+(?:евро|доллар\w*|рубл\w*)",
+    re.I,
+)
+
+# Ограничение TVL по умолчанию НЕ включено — ставим только если явно
+# прописать MAX_DEFILLAMA_TVL_USD в .env.
+_raw_tvl_cap = os.getenv("MAX_DEFILLAMA_TVL_USD", "").strip()
+MAX_DEFILLAMA_TVL_USD = float(_raw_tvl_cap) if _raw_tvl_cap else None
+
 
 # =====================================================================
 # ФИЛЬТРАЦИЯ ЗАЯВОК (ТОЛЬКО ВЕБ-САЙТЫ И ЛЕНДИНГИ, БЕЗ НАЙМА В ШТАТ)
@@ -205,7 +243,7 @@ TEAM_ONGOING_HR_STOP_PATTERNS = [
     r"обязанности\s*:|требования\s*:|наши\s+требования|💼\s*условия|что\s+нужно\s+делать",
     r"\bongoing\b|\blong[- ]?term\b|\bretainer\b|\bpart[- ]?time\b|на\s+постоянной|удалённ\w+\s+занятость|полн\w+\s+занятость",
     # HR-вакансии / поиск специалиста / GetCourse / таплинк
-    r"ищут\s+[\s\w,.'«”—-]{0,60}специалиста|ищем\s+[\s\w,.'«”—-]{0,60}специалиста",
+    r"ищ\w+\s+[\s\w,.'«”—-]{0,60}специалиста\s+(?:в\s+команду|в\s+штат|на\s+постоянку|для\s+постоянн\w+)",
     r"ваканси|открыта\s+вакансия|требуется\s+сотрудник|нам\s+нужен\s+специалист|ищем\s+сотрудник",
     r"getcourse|геткурс|таплинк|taplink",
     r"работы?\s+над\s+клиентскими\s+проектами|работа\b.*\bнад\s+клиентск",
@@ -233,6 +271,16 @@ STRICT_WEBSITE_PATTERNS = [
     r"(?:build|design|redesign|revamp|create|make|develop|need|looking\s+for)\s+(?:a\s+|an\s+|our\s+|my\s+|new\s+|custom\s+|simple\s+|clean\s+|modern\s+)?(?:[\w\-]+\s+){0,2}(?:website|web\s*site|landing\s*page|web\s*page|presale\s+site|token\s+site|crypto\s+site)",
     r"website\s+(?:design|redesign|revamp|builder|needed|for\s+our|for\s+my|for\s+a)",
     r"web\s+designer\s+(?:needed|wanted|for\s+(?:a|our|my))",
+    # --- расширение охвата (раньше эти формулировки терялись) ---
+    r"нужн\w*\s+(?:помощ[ьы]?\s+)?(?:с|по|для)\s+(?:сайт|лендинг|веб|сайтом|лендингом)",
+    r"(?:создание|разработка|редизайн|обновление|улучшение|переделк\w*|верстк\w*)\s+(?:сайта|лендинга|веб[ -]?сайта|посадочной)",
+    r"(?:сделать|собрать|запустить|переделать|обновить|улучшить)\s+(?:свой|наш|свою|нашу|мне|нам)?\s*(?:сайт|лендинг|одностраничник)",
+    r"реклам\w+\s+(?:сайт|лендинг)|одностранич\w+|посадочн\w+\s+страниц",
+    r"сайт\s+(?:для|под)\s+(?:бизнес|компани|стартап|продукт|проект|клиент)",
+    r"(?:build|launch|redesign|refresh|revamp|improve|fix|update|upgrade|order|get)\s+(?:a|an|our|my|the|us|new)?\s*(?:[\w-]+\s+){0,2}(?:website|site|landing\s*page|web\s*page)",
+    r"looking\s+for\s+(?:someone\s+)?(?:to\s+)?(?:build|design|redesign|create|fix)\s+(?:a|an|our|my)?\s*(?:website|site|landing)",
+    r"(?:website|site|landing\s*page)\s+(?:for|needed|redesign|revamp|design|development|нужен)",
+    r"(?:веб[ -]?сайт|сайт|лендинг)\s*(?:нужен|требуется|не\d{0,2}\s+устраивает|устарел)",
 ]
 
 # ---------------------------------------------------------------------
@@ -255,12 +303,14 @@ NON_BUYER_INTENT_PATTERNS = [
     r"нужно\s+ли\s+(?:делать|заказывать|создавать)\s+(?:сайт|лендинг)",
     r"а\s+что\s+если|как\s+вы\s+считаете|что\s+думаете|как\s+лучше\s+(?:сделать|сверстать|написать)",
     # отзывы / обзоры / ревью (ищут мнение, не исполнителя)
-    r"оставьте\s+отзыв|оставь\s+отзыв|отзыв\w*\s+о\s+(?:сайт|лендинг|студии)|обзор\s+(?:на\s+)?(?:сайт|лендинг|сервис)|ревью\b|review\b",
+    r"оставьте\s+отзыв|оставь\s+отзыв|отзыв\w*\s+о\s+(?:сайт|лендинг|студии)|обзор\s+(?:на\s+)?(?:сайт|лендинг|сервис)|ревью\b|"
+    r"(?:leave|write|share|post|drop)\s+(?:me\s+)?(?:a\s+)?review\b|\breview\s+(?:my|our|this)\s+(?:site|website|landing)",
     # розыгрыши / конкурсы / промо
     r"розыгрыш|конкурс\b|бесплатн\w+\s+(?:курс|доступ|подписк|участи)|промокод|зарегистрируйся\s+и\s+получи",
-    # сами нанимают (не заказывают сайт)
-    r"ищ\w+\s+(?:исполнител|подрядчик|фрилансер|специалист|дизайнер|разработчик)\s+(?:на\s+)?(?:проект|работ|сотрудничеств|в\s+команду)",
-    r"мы\s+ищем\s+(?:в\s+команду|исполнител|подрядчик|специалист|дизайнер|разработчик)",
+    # сами нанимают в команду/штат — НЕ путать с заказом сайта у фрилансера:
+    # «ищем подрядчика на сайт» — это нормальный лид.
+    r"ищ\w+\s+(?:исполнител|подрядчик|фрилансер|специалист|дизайнер|разработчик)\s+(?:на\s+)?(?:в\s+штат|в\s+команду|на\s+постоянку|на\s+долгосрочн\w+)",
+    r"мы\s+ищем\s+(?:в\s+команду|в\s+штат|на\s+постоянку)",
     # маркетплейс / купля-продажа
     r"прода[юём]\b|куплю|сдам\s+в\s+аренду|сниму|обмен\b|бартер",
 ]
@@ -288,6 +338,24 @@ STRICT_BUYER_PATTERNS = [
     r"i\s+want\s+to\s+(?:build|create|make|order|get|launch)\s+(?:a|an|my|our)\s+(?:website|landing|site|web\s*page)\b",
     r"\bmake\s+(?:me|us)\s+a\s+(?:website|landing|site|web\s*page)\b",
     r"help\s+(?:me|us)\s+(?:build|create|design|make)\s+(?:a|an|my|our)\s+(?:website|landing|site)",
+    # --- расширение охвата ---
+    r"нужн\w*\s+(?:помощ[ьы]|подрядчик|исполнител\w*|человек\w*)",
+    r"ищ\w*\s+(?:человека|кого[- ]?нибудь|кто|исполнител\w*|подрядчик\w*)\s+(?:кто\s+)?(?:сделает|создаст|разработает|поможет|возьмётся)",
+    r"кто\s+(?:может|сможет|сделает|возьмётся)\s+(?:сделать|собрать|сверстать|создать)?\s*(?:сайт|лендинг|одностраничник)",
+    r"готов\w*\s+(?:заплатить|оплатить)|сколько\s+(?:стоит|будет\s+стоить)|есть\s+бюджет|бюджет\s*[:—-]?\s*\d+",
+    r"(?:happy|willing|ready)\s+to\s+pay|paying\s+\$?\d+|i\s+can\s+pay\s+\$?\d+",
+    r"(?:need|want|looking\s+for)\s+(?:someone|help|a\s+pro|an?\s+expert)\s+(?:to|with|who)",
+    r"(?:i|we)\s+(?:need|want|would\s+like)\s+(?:help\s+)?(?:with\s+)?(?:to\s+)?(?:build|create|design|redesign|fix|launch|make)",
+    r"can\s+(?:someone|anyone)\s+(?:build|design|help|recommend)",
+    r"(?:hiring|need)\s+(?:a|an)\s+(?:freelancer|designer|developer|web\s*designer)\s+(?:for|to)\s+(?:a|the|my|our)?\s*(?:site|website|landing|web)",
+    r"ищем\s+(?:дизайнера|разработчика|верстальщика|подрядчика|исполнителя|веб[ -]?дизайнера)",
+]
+
+# Крупные игроки не нужны: пользователь берёт только ранние проекты.
+# Паттерны намеренно узкие, чтобы не вырезать мелкие стартапы.
+ENTERPRISE_STOP_PATTERNS = [
+    r"fortune\s*500|компани[яи]\s+из\s+fortune",
+    r"\bpublic\s+company\b|гос[-\s]?компани\w*",
 ]
 
 CRYPTO_PATTERNS = [
@@ -329,6 +397,7 @@ def evaluate_website_lead(
         CORPORATE_HR_STOP_PATTERNS,
         GERMAN_MARKET_STOP_PATTERNS,
         TEAM_ONGOING_HR_STOP_PATTERNS,
+        ENTERPRISE_STOP_PATTERNS,
     ):
         if any(re.search(pat, lower_with_urls) for pat in pat_group):
             return False, -100, []
@@ -347,6 +416,13 @@ def evaluate_website_lead(
     buyer_hits = [p for p in STRICT_BUYER_PATTERNS if re.search(p, lower)]
     if not force_buyer and not buyer_hits:
         return False, 0, []
+
+    # Крипто-оплата — плюс к оценке. Не-крипта — только предупреждение,
+    # НЕ отсекаем: больше свободы в выборе заявок.
+    non_crypto_match = NON_CRYPTO_PAYMENT_RE.search(lower)
+    payment_text = NON_CRYPTO_PAYMENT_RE.sub(" ", lower) if non_crypto_match else lower
+    crypto_payment = bool(CRYPTO_PAYMENT_RE.search(payment_text))
+    needs_fiat = bool(non_crypto_match) and not crypto_payment
 
     # Мусор не по сайтам (фото/видео/полиграфия/3D/стикеры)
     for junk in NON_WEBSITE_JUNK_PATTERNS:
@@ -373,6 +449,12 @@ def evaluate_website_lead(
         fit += 30
         badges.insert(0, "⚡ FRAMER")
 
+    if re.search(
+        r"редизайн|передела|обновить|улучшить|реконструкт|revamp|redesign|refresh|improve|outdated|устарел",
+        lower,
+    ):
+        badges.append("🛠 НУЖЕН РЕДИЗАЙН")
+
     if has_crypto:
         fit += 25
         badges.insert(0, "💎 CRYPTO/WEB3")
@@ -384,69 +466,248 @@ def evaluate_website_lead(
         fit += 10
         badges.append("💵 ЕСТЬ БЮДЖЕТ")
 
-    return True, min(fit, 99), badges
+    if crypto_payment:
+        fit += 10
+        badges.insert(0, "💰 КРИПТО-ОПЛАТА")
+    elif needs_fiat:
+        fit -= 10
+        badges.append("⚠️ БЕЗ КРИПТЫ")
+
+    return True, max(0, min(fit, 99)), badges
 
 
 # =====================================================================
-# АУДИТОР САЙТОВ (ИЩЕТ КРИПТО-ПРОЕКТЫ, У КОТОРЫХ РЕАЛЬНО НЕТ САЙТА)
+# АУДИТОР САЙТОВ: ЕСТЬ САЙТ / НЕТ САЙТА / ПЛОХОЙ САЙТ / НЕИЗВЕСТНО
+# =====================================================================
+# Раньше ЛЮБОЙ сетевой сбой (таймаут, TLS, connection reset) считался
+# «сайта нет» — отсюда лиды с уже существующими сайтами. Теперь отсутствие
+# сайта доказывается только отсутствием DNS / заглушкой / 404. Всё
+# неоднозначное помечается как unknown и НЕ уходит в выдачу.
 # =====================================================================
 
 PLACEHOLDER_DOMAINS = (
-    "linktr.ee", "gitbook.io", "notion.site", "notion.so", "medium.com",
-    "docs.google.com", "t.me/", "x.com/", "twitter.com/", "discord.gg",
-    "discord.com", "carrd.co", "beacons.ai", "github.com", "pump.fun",
-    "dexscreener.com", "geckoterminal.com",
+    "linktr.ee", "linktree.com", "gitbook.io", "notion.site", "notion.so",
+    "medium.com", "docs.google.com", "t.me/", "telegram.me/", "x.com/",
+    "twitter.com/", "discord.gg", "discord.com", "carrd.co", "beacons.ai",
+    "github.com", "pump.fun", "dexscreener.com", "geckoterminal.com",
+    "instagram.com", "facebook.com", "youtube.com", "tiktok.com",
 )
 
 COMING_SOON_REGEX = re.compile(
     r"coming\s+soon|under\s+construction|launching\s+soon|site\s+is\s+under|"
     r"website\s+coming\s+soon|parked\s+domain|domain\s+for\s+sale|buy\s+this\s+domain|"
-    r"default\s+web\s+site\s+page|this\s+domain\s+is\s+parked",
+    r"default\s+web\s+site\s+page|this\s+domain\s+is\s+parked|"
+    r"в\s+разработке|скоро\s+запуск",
     re.I,
 )
 
+PARKED_SITE_REGEX = re.compile(
+    r"buy this domain|domain is for sale|domain for sale|parked domain|sedoparking|"
+    r"godaddy\.com|aftermarket|dan\.com|namecheap|domain parking|registrar",
+    re.I,
+)
 
-async def audit_website_need(session: aiohttp.ClientSession, url: Optional[str]) -> Tuple[bool, str]:
+DEFAULT_SITE_TITLE_REGEX = re.compile(
+    r"^(?:home|homepage|index|untitled|untitled\s+document|new\s+site|"
+    r"just another wordpress(?:\s+blog|\s+site)?|welcome to nginx|"
+    r"apache2 ubuntu default page|default web site page)$",
+    re.I,
+)
+
+OBVIOUS_BAD_SITE_REGEX = re.compile(
+    r"just another wordpress|welcome to nginx|apache2 ubuntu default page|"
+    r"this site is under construction|website is under maintenance|"
+    r"your new website is ready|hello world!?|lorem ipsum|"
+    r"this is a test site|default web site page",
+    re.I,
+)
+
+# Технологические маркеры: если они есть — сайт реально рабочий, даже если
+# текст почти пустой (SPA/Framer/Webflow).
+WORKING_SITE_MARKERS = (
+    "framerusercontent", "data-wf-site", "webflow", "_next/static", "__next_data__",
+    'id="root"', "id='root'", 'id="app"', "squarespace", "wixstatic", "shopify",
+    "gatsby", "nuxt", "__sveltekit", "wp-content", "bios.elementor",
+)
+
+SITE_HAS = "has_site"
+SITE_NONE = "no_site"
+SITE_BAD = "bad_site"
+SITE_UNKNOWN = "unknown"
+
+
+@dataclass
+class SiteAudit:
+    status: str
+    reason: str
+    url: str = ""
+    confidence: int = 100
+
+    @property
+    def needs_site(self) -> bool:
+        return self.status in (SITE_NONE, SITE_BAD)
+
+
+def _domain_from_url(url: str) -> str:
+    try:
+        parsed = urllib.parse.urlparse(url if "://" in url else "https://" + url)
+        return (parsed.hostname or "").lower()
+    except (ValueError, TypeError):
+        return ""
+
+
+async def _domain_resolves(host: str) -> Optional[bool]:
+    """True — DNS есть, False — домена нет, None — проверить не удалось."""
+    if not host:
+        return None
+    loop = asyncio.get_running_loop()
+    try:
+        await asyncio.wait_for(loop.getaddrinfo(host, 443), timeout=4)
+        return True
+    except socket.gaierror:
+        return False
+    except Exception:
+        return None
+
+
+async def _fetch_site_html(
+    session: aiohttp.ClientSession, url: str
+) -> Tuple[Optional[int], str, str, str]:
+    """Возвращает (HTTP-код, финальный URL, HTML, ошибка)."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    last_error = ""
+    targets = [url]
+    if url.startswith("https://"):
+        targets.append("http://" + url[len("https://"):])
+    for target in targets:
+        try:
+            async with session.get(
+                target,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=12),
+                allow_redirects=True,
+                ssl=False,
+            ) as resp:
+                body = await resp.text(errors="ignore")
+                return resp.status, str(resp.url), body, ""
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, UnicodeError) as exc:
+            last_error = type(exc).__name__
+    return None, url, "", last_error
+
+
+async def audit_site(session: aiohttp.ClientSession, url: Optional[str]) -> SiteAudit:
+    """Надёжно определяет состояние сайта проекта."""
     if not url or not url.strip():
-        return True, "У проекта вообще нет сайта (указаны только соцсети и контракт)"
+        return SiteAudit(SITE_NONE, "У проекта нет сайта (указаны только соцсети/контракт)")
 
     clean_url = url.strip()
-    low = clean_url.lower()
+    if clean_url.startswith("//"):
+        clean_url = "https:" + clean_url
+    if "://" not in clean_url:
+        clean_url = "https://" + clean_url
 
+    low = clean_url.lower()
     for dom in PLACEHOLDER_DOMAINS:
         if dom in low:
-            return True, f"Вместо сайта стоит временная ссылка ({dom})"
+            return SiteAudit(SITE_NONE, f"Вместо сайта стоит временная ссылка ({dom})", clean_url)
 
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"}
-    try:
-        async with session.get(clean_url, headers=headers, timeout=8, allow_redirects=True, ssl=False) as resp:
-            if resp.status in (401, 403, 429):
-                return False, "Защищён Cloudflare (сайт уже есть)"
-            if resp.status == 404 or resp.status >= 500:
-                return True, f"Сайт сломан — выдаёт ошибку HTTP {resp.status} ({clean_url})"
-            html_text = await resp.text(errors="ignore")
-    except Exception:
-        return True, f"Домен не открывается / не куплен или упал ({clean_url})"
+    host = _domain_from_url(clean_url)
+    status, final_url, html_text, error = await _fetch_site_html(session, clean_url)
 
-    if any(
-        spa_marker in html_text
-        for spa_marker in ('id="root"', 'id="app"', "_next/static", 'type="module"', "framerusercontent", "data-wf-site")
-    ):
-        return False, "Рабочий сайт уже есть"
+    if error:
+        resolves = await _domain_resolves(host)
+        if resolves is False:
+            return SiteAudit(SITE_NONE, f"Домен {host} не существует (нет DNS) — сайта нет", clean_url, 90)
+        return SiteAudit(
+            SITE_UNKNOWN,
+            f"Не удалось проверить сайт {host} ({error}); домен отвечает — сайт может существовать",
+            clean_url,
+            0,
+        )
+
+    if status in (401, 403, 407, 429):
+        return SiteAudit(SITE_HAS, f"Сайт уже есть, но закрыт защитой/авторизацией (HTTP {status})", final_url)
+    if status in (404, 410):
+        return SiteAudit(SITE_NONE, f"Сайта нет — домен отдаёт HTTP {status}", final_url, 90)
+    if status >= 500:
+        return SiteAudit(SITE_BAD, f"Сайт есть, но сломан — отдаёт HTTP {status}", final_url)
+    if status is None or status >= 400:
+        return SiteAudit(SITE_UNKNOWN, f"Неоднозначный ответ домена (HTTP {status})", final_url, 0)
 
     soup = BeautifulSoup(html_text, "html.parser")
+    title_text = soup.title.get_text(" ", strip=True) if soup.title else ""
+    if COMING_SOON_REGEX.search(title_text):
+        return SiteAudit(SITE_NONE, "На домене висит заглушка «Coming Soon»", final_url)
+
     for tag in soup(["script", "style", "noscript", "svg"]):
         tag.decompose()
     visible_text = soup.get_text(" ", strip=True)
-    title_text = soup.title.get_text(" ", strip=True) if soup.title else ""
+    text_low = visible_text.lower()
 
-    if COMING_SOON_REGEX.search(title_text) or (len(visible_text) < 500 and COMING_SOON_REGEX.search(visible_text)):
-        return True, f"На домене висит заглушка «Coming Soon / В разработке» ({clean_url})"
+    if re.search(
+        r"just a moment|checking your browser|cf-browser-verification|enable javascript and cookies",
+        visible_text[:500],
+        re.I,
+    ):
+        return SiteAudit(SITE_UNKNOWN, "Страница антибота — сайт есть, но содержимое скрыто", final_url, 0)
 
-    if len(visible_text) < 80 and len(html_text) < 1500:
-        return True, f"На домене пустая страница-заглушка ({clean_url})"
+    if len(visible_text) < 500 and COMING_SOON_REGEX.search(visible_text):
+        return SiteAudit(SITE_NONE, "На домене заглушка «в разработке»", final_url)
+    if len(visible_text) < 800 and PARKED_SITE_REGEX.search(visible_text):
+        return SiteAudit(SITE_NONE, "Домен продаётся/запаркован — сайта нет", final_url)
+    if not visible_text and len(html_text) < 1200:
+        return SiteAudit(SITE_NONE, "На домене пустая страница-заглушка", final_url)
 
-    return False, "Рабочий сайт уже есть"
+    if OBVIOUS_BAD_SITE_REGEX.search(title_text) or OBVIOUS_BAD_SITE_REGEX.search(text_low[:2000]):
+        return SiteAudit(SITE_BAD, "На домене дефолтная/недоделанная страница", final_url)
+
+    html_low = html_text.lower()
+    if any(marker in html_low for marker in WORKING_SITE_MARKERS):
+        return SiteAudit(SITE_HAS, "Рабочий сайт уже есть", final_url)
+
+    # Оценка «плохого» сайта: старый/пустой/без метаданных/без HTTPS.
+    score = 0
+    problems: List[str] = []
+    if final_url.startswith("http://"):
+        score += 1
+        problems.append("нет HTTPS")
+    if DEFAULT_SITE_TITLE_REGEX.search(title_text.strip()) or not title_text:
+        score += 3
+        problems.append("дефолтный/отсутствующий заголовок")
+    if len(visible_text) < 120:
+        score += 3
+        problems.append("почти нет контента")
+    elif len(visible_text) < 250:
+        score += 1
+        problems.append("мало контента")
+    if not soup.find("meta", attrs={"name": "description"}) and not soup.find(
+        "meta", attrs={"property": "og:description"}
+    ):
+        score += 1
+        problems.append("нет мета-описания")
+    if not soup.find("meta", attrs={"name": "viewport"}):
+        score += 1
+        problems.append("нет мобильной вёрстки (viewport)")
+    if len(html_text) > 20000 and len(visible_text) < 200:
+        score += 2
+        problems.append("много кода при пустой странице")
+
+    if score >= BAD_SITE_MIN_SCORE:
+        return SiteAudit(SITE_BAD, "Плохой сайт: " + ", ".join(problems), final_url)
+    return SiteAudit(SITE_HAS, "Рабочий сайт уже есть", final_url)
+
+
+async def audit_website_need(
+    session: aiohttp.ClientSession, url: Optional[str]
+) -> Tuple[bool, str]:
+    """Обратная совместимость: (нужен ли сайт, причина)."""
+    res = await audit_site(session, url)
+    return res.needs_site, res.reason
 
 
 # =====================================================================
@@ -621,8 +882,13 @@ async def _probe_domains(
 
 async def discover_hidden_website(
     session: aiohttp.ClientSession, cand: dict
-) -> Tuple[bool, str, str]:
-    """Возвращает (has_site, reason, url). Если сайт реально есть — отсекаем."""
+) -> Tuple[bool, str, str, str]:
+    """Ищет сайт в био соцсетей и по «левым» доменам.
+
+    Возвращает (есть_хороший_сайт, статус, причина, url). Статус может быть
+    has_site / bad_site / unknown — это позволяет не путать сломанный сайт
+    с отсутствующим и не отправлять непроверенные лиды.
+    """
     socials = cand.get("socials", []) or []
     handles = _extract_handles(socials)[:3]
     ca = cand.get("ca", "")
@@ -632,24 +898,35 @@ async def discover_hidden_website(
     # 1) Био X (fxtwitter) + 2) био Telegram — параллельно
     bios = await asyncio.gather(
         *([_fxtwitter_site(session, h) for h in handles]
-          + [_tme_site(session, h) for h in handles])
+          + [_tme_site(session, h) for h in handles]),
+        return_exceptions=True,
     )
+    bad_site: Optional[SiteAudit] = None
+    unknown_url = ""
     for site in bios:
-        if not site:
+        if not site or isinstance(site, BaseException):
             continue
-        if any(d in site.lower() for d in PLACEHOLDER_DOMAINS):
+        if any(d in str(site).lower() for d in PLACEHOLDER_DOMAINS):
             continue
-        needs, _ = await audit_website_need(session, site)
-        if not needs:  # сайт реально существует
-            return True, f"У проекта уже есть сайт (найден в био соцсетей): {site}", site
+        res = await audit_site(session, str(site))
+        if res.status == SITE_HAS:
+            return True, SITE_HAS, f"У проекта уже есть сайт (найден в био соцсетей): {site}", str(site)
+        if res.status == SITE_BAD and bad_site is None:
+            bad_site = res
+        if res.status == SITE_UNKNOWN:
+            unknown_url = str(site)
 
     # 3) Умное зондирование доменов <slug>.<tld>
     slugs = build_candidate_slugs(name, symbol, handles)
     found = await _probe_domains(session, slugs, ca, symbol, handles)
     if found:
-        return True, f"У проекта уже есть сайт (найден по соцсетям/контракту): {found}", found
+        return True, SITE_HAS, f"У проекта уже есть сайт (найден по соцсетям/контракту): {found}", found
 
-    return False, "", ""
+    if bad_site:
+        return False, SITE_BAD, f"У проекта есть плохой сайт: {bad_site.reason}", bad_site.url
+    if unknown_url:
+        return False, SITE_UNKNOWN, f"Сайт в био не удалось проверить: {unknown_url}", unknown_url
+    return False, "", "", ""
 
 
 # =====================================================================
@@ -741,6 +1018,7 @@ def format_telegram_html(lead: LeadItem) -> str:
         parts.append(html.escape(full_body))
 
     footer = (
+        f"💼 <b>Оффер:</b> {html.escape(LEAD_OFFER)}\n"
         f"👤 <b>Контакт:</b> {html.escape(smart_trim(lead.contact, 300))}\n"
         f"🔗 <a href=\"{html.escape(lead.url, quote=True)}\">Открыть оригинал</a>"
     )
@@ -749,7 +1027,10 @@ def format_telegram_html(lead: LeadItem) -> str:
     return "\n\n".join(parts)
 
 
-async def send_telegram_alert(session: aiohttp.ClientSession, lead: LeadItem, dry_run: bool = False) -> None:
+async def send_telegram_alert(
+    session: aiohttp.ClientSession, lead: LeadItem, dry_run: bool = False
+) -> bool:
+    """Возвращает True, только если заявка реально доставлена."""
     if dry_run or not BOT_TOKEN or not OWNER_CHAT_ID:
         print("\n" + "=" * 74)
         print(f"[Lead Finder] {' · '.join(lead.badges)}")
@@ -761,7 +1042,7 @@ async def send_telegram_alert(session: aiohttp.ClientSession, lead: LeadItem, dr
         print(f"Контакт            : {lead.contact}")
         print(f"Ссылка             : {lead.url}")
         print("=" * 74)
-        return
+        return True
 
     api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
@@ -770,16 +1051,23 @@ async def send_telegram_alert(session: aiohttp.ClientSession, lead: LeadItem, dr
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
-    try:
-        async with session.post(api_url, json=payload, timeout=15) as resp:
-            if resp.status == 429:
-                await asyncio.sleep(3.5)
-                await session.post(api_url, json=payload, timeout=15)
-            elif resp.status != 200:
+    for attempt in range(3):
+        try:
+            async with session.post(api_url, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status == 200:
+                    return True
+                if resp.status == 429:
+                    retry_after = str(resp.headers.get("Retry-After", "3"))
+                    delay = float(retry_after) if retry_after.isdigit() else 3.0
+                    await asyncio.sleep(min(delay, 10) * (attempt + 1))
+                    continue
                 err = await resp.text()
                 log.warning("Ошибка отправки в Telegram (%s): %s", resp.status, err[:200])
-    except Exception as exc:
-        log.warning("Сбой отправки в Telegram: %s", exc)
+                return False
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            log.warning("Сбой отправки в Telegram (попытка %d): %s", attempt + 1, exc)
+            await asyncio.sleep(2 * (attempt + 1))
+    return False
 
 
 # =====================================================================
@@ -787,62 +1075,71 @@ async def send_telegram_alert(session: aiohttp.ClientSession, lead: LeadItem, dr
 # =====================================================================
 
 async def fetch_reddit_arcticshift(session: aiohttp.ClientSession) -> Tuple[int, List[LeadItem]]:
+    """Посты + (опционально) комментарии Arctic Shift через бесплатный API."""
     sem = asyncio.Semaphore(4)
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)).timestamp()
-
     after_ts = int(cutoff_ts)
-    urls: List[str] = [
-        f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&after={after_ts}&limit=50&sort=desc"
+    api = "https://arctic-shift.photon-reddit.com/api"
+
+    post_urls: List[str] = [
+        f"{api}/posts/search?subreddit={urllib.parse.quote(sub)}&after={after_ts}&limit=100&sort=desc"
         for sub in REDDIT_SUBREDDITS
     ]
     # Доп. поиск по высокодоходным парам (сабреддит, ключевое слово) — ловит
-    # заявки, утонувшие в общей ленте. Больше пар = шире охват.
+    # заявки, утонувшие в общей ленте. По документации Arctic Shift для постов
+    # ключевое слово передаётся параметром `query`, а для комментариев — `body`.
     keyword_queries = [
         ("forhire", "website"), ("forhire", "landing"), ("forhire", "framer"),
-        ("forhire", "web"), ("forhire", "design"),
-        ("DesignJobs", "website"), ("DesignJobs", "landing"), ("DesignJobs", "framer"),
-        ("HireADesigner", "website"), ("HireADesigner", "landing"),
-        ("slavelabour", "website"), ("freelance_forhire", "website"),
-        ("freelance", "website"), ("freelance", "landing"),
-        ("framer", "website"), ("web_design", "website"), ("webdev", "landing"),
-        ("solana", "website"), ("CryptoCurrency", "website"), ("Web3", "website"),
-        ("startups", "landing"), ("Entrepreneur", "website"), ("smallbusiness", "website"),
-        ("ecommerce", "website"), ("Shopify", "website"), ("marketing", "landing"),
+        ("forhire", "web design"), ("DesignJobs", "website"), ("DesignJobs", "landing"),
+        ("DesignJobs", "framer"), ("HireADesigner", "website"),
+        ("HireADesigner", "landing"), ("slavelabour", "website"),
+        ("freelance_forhire", "website"), ("freelance", "website"),
+        ("freelance", "landing"), ("framer", "website"), ("web_design", "website"),
+        ("webdev", "landing"), ("solana", "website"), ("CryptoCurrency", "website"),
+        ("Web3", "website"), ("startups", "landing"), ("Entrepreneur", "website"),
+        ("smallbusiness", "website"), ("ecommerce", "website"),
+        ("Shopify", "website"), ("marketing", "landing"), ("SaaS", "landing page"),
+        ("webdesign", "redesign"), ("smallbusinessowner", "website"),
+        ("indiehackers", "landing"), ("SideProject", "website"),
     ]
     for sub, kw in keyword_queries:
-        urls.append(
-            f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&after={after_ts}&query={kw}&limit=40&sort=desc"
+        post_urls.append(
+            f"{api}/posts/search?subreddit={urllib.parse.quote(sub)}&after={after_ts}"
+            f"&query={urllib.parse.quote(kw)}&limit=100&sort=desc"
         )
 
     async def get_json(u: str) -> List[dict]:
         async with sem:
             for attempt in range(4):
                 try:
-                    async with session.get(u, headers=headers, timeout=15) as resp:
+                    async with session.get(
+                        u, headers=headers, timeout=aiohttp.ClientTimeout(total=20)
+                    ) as resp:
                         if resp.status == 200:
-                            data = await resp.json()
+                            data = await resp.json(content_type=None)
                             return data.get("data") or []
-                        if resp.status == 422:  # ArcticShift временно ограничивает частые запросы
-                            await asyncio.sleep(1.2 * (attempt + 1))
+                        if resp.status in (429, 422, 500, 502, 503, 504):
+                            retry_after = resp.headers.get("Retry-After", "")
+                            delay = float(retry_after) if retry_after.isdigit() else 2.0 * (attempt + 1)
+                            await asyncio.sleep(min(delay, 8))
                             continue
                         return []
-                except Exception:
-                    await asyncio.sleep(1.0 * (attempt + 1))
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                    await asyncio.sleep(1.5 * (attempt + 1))
             return []
 
-    batches = await asyncio.gather(*(get_json(u) for u in urls))
-    seen_post_ids: Set[str] = set()
     scanned = 0
     leads: List[LeadItem] = []
-    job_subs = {"forhire", "designjobs", "slavelabour", "jobs4bitcoins", "freelance_forhire", "hireadesigner"}
+    seen_ids: Set[str] = set()
 
+    batches = await asyncio.gather(*(get_json(u) for u in post_urls))
     for batch in batches:
         for post in batch:
             pid = str(post.get("id") or "")
-            if not pid or pid in seen_post_ids:
+            if not pid or pid in seen_ids:
                 continue
-            seen_post_ids.add(pid)
+            seen_ids.add(pid)
             scanned += 1
 
             created_utc = float(post.get("created_utc") or 0)
@@ -859,19 +1156,10 @@ async def fetch_reddit_arcticshift(session: aiohttp.ClientSession) -> Tuple[int,
             title = str(post.get("title") or "").strip()
             subreddit = str(post.get("subreddit") or "reddit")
             flair = str(post.get("link_flair_text") or "")
-
             if re.search(r"for\s*hire|offer|selling|showcase|promo", flair, re.I):
                 continue
 
             full_title = f"[{flair}] {title}".strip() if flair else title
-            combined_post = f"{full_title}\n{selftext}".lower()
-            if subreddit.lower() not in job_subs:
-                if not re.search(
-                    r"\[hiring\]|looking\s+to\s+hire|looking\s+for\s+(?:a|an|someone)|need\s+someone\s+to\s+(?:build|design|redesign)|hire\s+a\s+(?:framer|web|designer)|who\s+can\s+(?:build|design)",
-                    combined_post,
-                ):
-                    continue
-
             is_match, fit, badges = evaluate_website_lead(
                 selftext, title=full_title, is_english_source=True
             )
@@ -879,21 +1167,67 @@ async def fetch_reddit_arcticshift(session: aiohttp.ClientSession) -> Tuple[int,
                 continue
 
             permalink = str(post.get("permalink") or f"/r/{subreddit}/comments/{pid}/")
-            post_url = f"https://www.reddit.com{permalink}"
-            dm_url = f"https://www.reddit.com/message/compose/?to={author}"
-
             leads.append(
                 LeadItem(
                     uid=f"reddit:{pid}",
                     source=f"Reddit (r/{subreddit})",
                     title=title,
                     body=selftext,
-                    url=post_url,
-                    contact=f"u/{author} — Личка: {dm_url}",
+                    url=f"https://www.reddit.com{permalink}",
+                    contact=f"u/{author} — Личка: https://www.reddit.com/message/compose/?to={author}",
                     badges=badges,
                     fit_percent=fit,
                 )
             )
+
+    # ---- Заказы в комментариях: "I need a website…", "anyone build a landing?" ----
+    if ENABLE_REDDIT_COMMENTS:
+        comment_pairs = [
+            (sub, kw)
+            for sub in ("forhire", "DesignJobs", "web_design", "webdev", "freelance",
+                        "smallbusiness", "startups", "Entrepreneur", "SaaS", "Web3", "solana")
+            for kw in ("website", "landing page", "need a site")
+        ]
+        comment_urls = [
+            f"{api}/comments/search?subreddit={urllib.parse.quote(sub)}&after={after_ts}"
+            f"&body={urllib.parse.quote(kw)}&limit=100&sort=desc"
+            for sub, kw in comment_pairs
+        ]
+        for batch in await asyncio.gather(*(get_json(u) for u in comment_urls)):
+            for comment in batch:
+                cid = str(comment.get("id") or "")
+                if not cid or cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                scanned += 1
+                created_utc = float(comment.get("created_utc") or 0)
+                if created_utc and created_utc < cutoff_ts:
+                    continue
+                body = str(comment.get("body") or "").strip()
+                author = str(comment.get("author") or "").strip()
+                if not body or not author or author in ("[deleted]", "AutoModerator"):
+                    continue
+                if body in ("[removed]", "[deleted]") or body.startswith(">"):
+                    continue
+                subreddit = str(comment.get("subreddit") or "reddit")
+                is_match, fit, badges = evaluate_website_lead(
+                    body, is_english_source=True
+                )
+                if not is_match:
+                    continue
+                permalink = str(comment.get("permalink") or f"/r/{subreddit}/comments/{cid}/")
+                leads.append(
+                    LeadItem(
+                        uid=f"reddit_comment:{cid}",
+                        source=f"Reddit комментарий (r/{subreddit})",
+                        title="",
+                        body=body,
+                        url=f"https://www.reddit.com{permalink}",
+                        contact=f"u/{author} — Личка: https://www.reddit.com/message/compose/?to={author}",
+                        badges=badges,
+                        fit_percent=fit,
+                    )
+                )
 
     return scanned, leads
 
@@ -1030,18 +1364,20 @@ async def fetch_crypto_projects_without_website(session: aiohttp.ClientSession) 
                         continue
                     slug = str(p.get("slug") or p.get("name") or "").lower().replace(" ", "-")
                     tvl = float(p.get("tvl") or 0)
+                    if MAX_DEFILLAMA_TVL_USD is not None and tvl > MAX_DEFILLAMA_TVL_USD:
+                        continue  # Include the cap only if the user enabled it in .env
                     cat = str(p.get("category") or "Web3")
                     candidates[f"defillama:{slug}"] = {
                         "uid": f"defillama:{slug}",
-                            "source": f"DefiLlama ({cat})",
-                            "name": str(p.get("name") or ""),
-                            "website": str(p.get("url") or "").strip(),
-                            "socials": [f"https://x.com/{tw}"],
-                            "url": f"https://defillama.com/protocol/{slug}",
-                            "ca": "",
-                            "symbol": "",
-                            "metrics": f"Свежий Web3/DeFi протокол (категория: {cat}), TVL на смарт-контрактах: ${tvl:,.0f}.",
-                        }
+                        "source": f"DefiLlama ({cat})",
+                        "name": str(p.get("name") or ""),
+                        "website": str(p.get("url") or "").strip(),
+                        "socials": [f"https://x.com/{tw}"],
+                        "url": f"https://defillama.com/protocol/{slug}",
+                        "ca": "",
+                        "symbol": "",
+                        "metrics": f"Свежий Web3/DeFi протокол (категория: {cat}), TVL на смарт-контрактах: ${tvl:,.0f}.",
+                    }
     except Exception:
         pass
 
@@ -1049,25 +1385,43 @@ async def fetch_crypto_projects_without_website(session: aiohttp.ClientSession) 
 
     async def verify_candidate(cand: dict) -> Optional[LeadItem]:
         async with sem:
-            needs_site, reason = await audit_website_need(session, cand["website"])
-            if not needs_site:
+            primary = await audit_site(session, cand["website"])
+            if primary.status == SITE_HAS:
+                return None
+            # Сайт, который не удалось проверить, больше НЕ считается отсутствующим.
+            if primary.status == SITE_UNKNOWN and not ALLOW_UNVERIFIED_NO_SITE:
                 return None
 
             # ГЛУБОКАЯ проверка: сайт мог быть спрятан в био X / TG или на
             # «левом» домене вроде <slug>.fun (пример: snailcat.fun для $scat).
-            has_site, hidden_reason, _ = await discover_hidden_website(session, cand)
+            has_site, hidden_status, hidden_reason, hidden_url = await discover_hidden_website(session, cand)
             if has_site:
                 return None
+            if hidden_status == SITE_UNKNOWN and not ALLOW_UNVERIFIED_NO_SITE:
+                return None
+
+            is_bad = primary.status == SITE_BAD or hidden_status == SITE_BAD
+            if is_bad:
+                reason = hidden_reason if hidden_status == SITE_BAD else primary.reason
+                site_url = hidden_url or primary.url
+                badges = ["🛠 ПЛОХОЙ САЙТ", "💎 CRYPTO/USDT"]
+                fit = 78
+                site_line = f"Сайт: {site_url}.\n" if site_url else ""
+            else:
+                reason = primary.reason or "У проекта нет сайта"
+                badges = ["🔥 БЕЗ САЙТА", "💎 CRYPTO/USDT"]
+                fit = 95
+                site_line = ""
 
             return LeadItem(
                 uid=cand["uid"],
                 source=cand["source"],
                 title=cand["name"],
-                body=f"Проблема с сайтом: {reason}.\n{cand['metrics']}",
+                body=f"Проблема с сайтом: {reason}.\n{site_line}{cand['metrics']}",
                 url=cand["url"],
                 contact=" | ".join(cand["socials"][:3]),
-                badges=["🔥 БЕЗ САЙТА", "💎 CRYPTO/USDT"],
-                fit_percent=95,
+                badges=badges,
+                fit_percent=fit,
             )
 
     audited = await asyncio.gather(*(verify_candidate(c) for c in candidates.values()))
@@ -1079,6 +1433,12 @@ async def fetch_crypto_projects_without_website(session: aiohttp.ClientSession) 
 # ПОТОК 3: ФРИЛАНС-КАНАЛЫ TELEGRAM + СЕРВЕРНЫЙ ПОИСК (БЕЗ АККАУНТА)
 # =====================================================================
 
+# Состояние ротации каналов/поисковых запросов Telegram (между циклами).
+TG_CHANNEL_CURSOR = 0
+TG_TERM_CURSOR = 0
+TG_CHANNEL_FAILS: Dict[str, int] = {}
+
+
 def _split_digest_blocks(full_text: str) -> List[str]:
     parts = re.split(r"(?=(?:^|\s)\d{1,2}\.\s+#)", full_text)
     if len(parts) >= 3:
@@ -1087,36 +1447,57 @@ def _split_digest_blocks(full_text: str) -> List[str]:
 
 
 async def fetch_public_tg_channels(session: aiohttp.ClientSession) -> Tuple[int, List[LeadItem]]:
-    sem = asyncio.Semaphore(12)
+    sem = asyncio.Semaphore(6)
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
     cutoff_dt = datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)
 
-    # Расширенный пул поисковых фраз: ловим заявки на сайты/лендинги по-русски и по-английски
-    TG_SEARCH_TERMS = ["лендинг", "framer", "landing", "сайт", "website"]
+    # Раньше за один проход делалось 60 каналов × 6 запросов = 360 запросов
+    # к t.me. Telegram отвечал 429/капчой, и большая часть постов просто не
+    # подгружалась. Теперь за проход берём TG_CHANNELS_PER_POLL каналов,
+    # остальные — по кругу в следующих циклах, поисковый термин ротируется.
+    global TG_CHANNEL_CURSOR, TG_TERM_CURSOR
+    active = [c for c in TG_PUBLIC_CHANNELS if TG_CHANNEL_FAILS.get(c, 0) < 6] or list(TG_PUBLIC_CHANNELS)
+    start = TG_CHANNEL_CURSOR % len(active)
+    batch_size = min(TG_CHANNELS_PER_POLL, len(active))
+    selected = [active[(start + k) % len(active)] for k in range(batch_size)]
+    TG_CHANNEL_CURSOR = (start + batch_size) % len(active)
+    term = TG_SEARCH_TERMS[TG_TERM_CURSOR % len(TG_SEARCH_TERMS)]
+    TG_TERM_CURSOR += 1
 
     tasks_urls: List[Tuple[str, str]] = []
-    for ch in TG_PUBLIC_CHANNELS:
+    for ch in selected:
         tasks_urls.append((ch, f"https://t.me/s/{ch}"))
-        for term in TG_SEARCH_TERMS:
-            tasks_urls.append((ch, f"https://t.me/s/{ch}?q={urllib.parse.quote(term)}"))
+        tasks_urls.append(
+            (ch, f"https://t.me/s/{ch}?q={urllib.parse.quote(term)}")
+        )
 
     async def fetch_page(ch: str, url: str) -> Tuple[str, str]:
         async with sem:
-            try:
-                async with session.get(url, headers=headers, timeout=12) as resp:
-                    if resp.status != 200:
+            for attempt in range(2):
+                try:
+                    async with session.get(
+                        url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)
+                    ) as resp:
+                        if resp.status == 200:
+                            return ch, await resp.text(errors="ignore")
+                        if resp.status in (429, 503):
+                            await asyncio.sleep(1.5 * (attempt + 1))
+                            continue
                         return ch, ""
-                    return ch, await resp.text(errors="ignore")
-            except Exception:
-                return ch, ""
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                    await asyncio.sleep(1.0 * (attempt + 1))
+            return ch, ""
 
     pages = await asyncio.gather(*(fetch_page(ch, u) for ch, u in tasks_urls))
+    channel_hits: Dict[str, bool] = {ch: False for ch in selected}
     seen_posts: Set[str] = set()
     scanned = 0
     leads: List[LeadItem] = []
 
     for ch, page_html in pages:
-        if not page_html:
+        if page_html:
+            channel_hits[ch] = True
+        else:
             continue
         soup = BeautifulSoup(page_html, "html.parser")
         for msg_div in soup.select(".tgme_widget_message"):
@@ -1200,6 +1581,12 @@ async def fetch_public_tg_channels(session: aiohttp.ClientSession) -> Tuple[int,
                         fit_percent=fit,
                     )
                 )
+
+    for ch in selected:
+        if channel_hits.get(ch):
+            TG_CHANNEL_FAILS[ch] = 0
+        else:
+            TG_CHANNEL_FAILS[ch] = TG_CHANNEL_FAILS.get(ch, 0) + 1
 
     return scanned, leads
 
@@ -1318,15 +1705,28 @@ async def dispatch_leads(
     elapsed: float,
 ) -> None:
     new_count = 0
+    already = 0
+    failed = 0
     for lead in matched_leads:
-        if not store.is_seen(lead.uid):
+        if store.is_seen(lead.uid):
+            already += 1
+            continue
+        # Помечаем просмотренным ТОЛЬКО после успешной отправки — иначе
+        # заявка терялась навсегда при любом сбое Telegram.
+        ok = await send_telegram_alert(session, lead)
+        if ok:
             store.mark_seen(lead.uid)
-            await send_telegram_alert(session, lead)
             new_count += 1
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.4)
+        else:
+            failed += 1
 
-    already = len(matched_leads) - new_count
-    extra = f" (ранее уже присылал: {already})" if already > 0 else ""
+    notes = []
+    if already:
+        notes.append(f"ранее уже присылал: {already}")
+    if failed:
+        notes.append(f"НЕ доставлено, повторим в следующем цикле: {failed}")
+    extra = f" ({'; '.join(notes)})" if notes else ""
     log.info(
         "%s: проверено %d шт. за %.1f сек -> подошло: %d | НОВЫХ отправлено: %d%s",
         label,
@@ -1380,6 +1780,13 @@ async def run_self_test() -> None:
             fetch_web3_freelance_boards(session),
         )
         print(f"Проверено всего: {rd_sc + nw_sc + tg_sc + wb_sc} | Найдено подходящих: {len(rd_l) + len(nw_l) + len(tg_l) + len(wb_l)}")
+        for name, sc, ld in (
+            ("Reddit (посты+комментарии)", rd_sc, rd_l),
+            ("Крипто без/с плохим сайтом", nw_sc, nw_l),
+            ("Telegram", tg_sc, tg_l),
+            ("Web3-биржи", wb_sc, wb_l),
+        ):
+            print(f"  {name:<32} проверено {sc:>5} | подошло {len(ld):>3}")
         for item in (nw_l[:2] + tg_l[:2] + rd_l[:1]):
             print("\n--- ПРИМЕР КАРТОЧКИ В TELEGRAM ---")
             print(BeautifulSoup(format_telegram_html(item), "html.parser").get_text())
