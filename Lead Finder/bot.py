@@ -1329,10 +1329,30 @@ def smart_trim(text: str, max_len: int) -> str:
     return cut.rstrip(" ,;:-—.") + "..."
 
 
+def fit_verdict(percent: int) -> str:
+    """
+    Живая оценка вместо канцелярского «насколько это конкретно подходит».
+    Никакой фиксированной шкалы — просто свободная реакция + процент.
+    """
+    p = int(percent)
+    if p >= 92:
+        verdict = "огонь, бери"
+    elif p >= 85:
+        verdict = "подходит хорошо"
+    elif p >= 75:
+        verdict = "в целом подходит"
+    elif p >= 65:
+        verdict = "так себе, есть вопросы"
+    elif p >= 50:
+        verdict = "не совсем то"
+    else:
+        verdict = "слабо, скорее мимо"
+    return f"{verdict} · {p}%"
+
+
 def describe_fit(percent: int) -> str:
-    # Пользователь просил писать строго «Насколько это подходит 95%» —
-    # без лишних слов в скобках.
-    return f"{percent}%"
+    """Совместимость со старым кодом/тестами."""
+    return fit_verdict(percent)
 
 
 GENERIC_BADGES = {"🌐 НУЖЕН САЙТ", "🔥 БЕЗ САЙТА"}
@@ -1370,7 +1390,7 @@ def format_telegram_html(lead: LeadItem) -> str:
         header_lines.append(f"📅 <b>Опубликовано:</b> {html.escape(age_str)}")
     header_lines = header_lines + [
         f"<b>{html.escape(badges_str)}</b>",
-        f"🎯 <b>Насколько это конкретно подходит:</b> {html.escape(fit_str)} — {html.escape(reasons)}",
+        f"🎯 <b>Подходит:</b> {html.escape(fit_str)} — {html.escape(reasons)}",
         f"📡 <b>Источник:</b> {html.escape(lead.source)}",
     ]
     if lead.site_status:
@@ -1405,7 +1425,7 @@ TELEGRAM_WARNED: Set[str] = set()
 def _console_lead(lead: LeadItem) -> None:
     print("\n" + "=" * 74)
     print(f"[Lead Finder] {' · '.join(lead.badges)}")
-    print(f"Насколько это конкретно подходит : {describe_fit(lead.fit_percent)} — {_concrete_reasons(lead)}")
+    print(f"Подходит            : {fit_verdict(lead.fit_percent)} — {_concrete_reasons(lead)}")
     print(f"Источник           : {lead.source}")
     if lead.site_status:
         print(f"Проверка сайта     : {lead.site_status}")
@@ -1707,6 +1727,8 @@ def apply_site_check(lead: LeadItem, check: SiteCheck) -> LeadItem:
         lead.fit_percent = max(20, lead.fit_percent - 15)
         lead.badges = [b for b in lead.badges if b not in ("🔥 САЙТА НЕТ", "🌐 НУЖЕН САЙТ")]
         lead.badges.append(check.label)
+    if "🔥 САЙТА НЕТ" in lead.badges:
+        lead.badges = [b for b in lead.badges if b != "🌐 НУЖЕН САЙТ"]
     lead.badges = list(dict.fromkeys(lead.badges))
     return lead
 
@@ -2624,6 +2646,26 @@ def run_offline_selftest() -> int:
     print(f"[{'OK  ' if a != c else 'FAIL'}] разные заказы -> разные отпечатки")
     if a == c:
         fails += 1
+
+    print("\n--- Простая формулировка оценки ---")
+    sample_card = format_telegram_html(LeadItem(
+        uid="x", source="test", title="", body="Нужен лендинг для Web3 проекта",
+        url="https://example.com", contact="@user", badges=["🌐 НУЖЕН САЙТ"], fit_percent=90,
+    ))
+    bad_phrase = "насколько это" in sample_card.lower()
+    print(f"[{'OK  ' if not bad_phrase else 'FAIL'}] в карточке нет «насколько это подходит»")
+    if bad_phrase:
+        fails += 1
+    verdict_ok = "подходит:" in sample_card.lower() and "%" in sample_card
+    print(f"[{'OK  ' if verdict_ok else 'FAIL'}] есть свободная оценка + процент")
+    if not verdict_ok:
+        fails += 1
+    for p, must in ((95, "огонь"), (88, "хорошо"), (58, "не совсем"), (30, "слабо")):
+        got = fit_verdict(p)
+        ok = must in got.lower()
+        print(f"[{'OK  ' if ok else 'FAIL'}] {p}% -> {got}")
+        if not ok:
+            fails += 1
 
     print("\n--- Портфолио в карточке убрано ---")
     sample = LeadItem(uid="x", source="test", title="", body="Нужен лендинг для Web3 проекта",
