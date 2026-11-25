@@ -25,6 +25,7 @@ Lead Finder — Поиск клиентов на создание веб-сай�
 
 import argparse
 import asyncio
+import hashlib
 import html
 import logging
 import os
@@ -102,6 +103,9 @@ OWNER_CHAT_IDS: List[str] = [c.strip() for c in re.split(r"[,;\s]+", OWNER_CHAT_
 MY_PORTFOLIO_URL = os.getenv("MY_PORTFOLIO_URL", "").strip()
 
 MAX_POST_AGE_DAYS = int(os.getenv("MAX_POST_AGE_DAYS", "7"))
+# Главный фильтр «только актуальное»: лид старше N дней не присылаем
+# (365 = год). Старое, но активное («still looking», «актуально») проходит.
+MAX_LEAD_AGE_DAYS = int(os.getenv("MAX_LEAD_AGE_DAYS", "365"))
 # Крипто-тематика больше НЕ обязательна: она только повышает приоритет лида.
 STRICT_CRYPTO_KEYWORDS_ONLY = os.getenv("STRICT_CRYPTO_KEYWORDS_ONLY", "false").lower() == "true"
 # Мягкий порог ликвидности — только чтобы отсечь пустые/скам-пулы, не «гигантов».
@@ -250,6 +254,212 @@ TEAM_ONGOING_HR_STOP_PATTERNS = [
     r"работа\b.*\bнад\s+клиентск",
 ]
 
+NOT_MY_WORK_PATTERNS = [
+    # чат-боты / боты / автоматизация / CRM-интеграции
+    r"\bчат[\s-]?бот|\bчатбот|\bтелеграм[\s-]?бот|\bтг[\s-]?бот|\bбот\w*\s+(?:для|под|с|на)\b",
+    r"\bchat[\s-]?bot|\btelegram\s+bot|\bdiscord\s+bot|\bwa\s+bot|\bbot\s+(?:for|with|that|to)\b",
+    r"\bamocrm\b|\bbitrix24\b|\bcrm\b|\bинтеграц\w+\s+с\s+(?:crm|сайтом|1с)",
+    r"\bпарсер\w*|\bскрипт\w*\s+для|\bавтоматизац\w+",
+    r"бот\w*\s+должен|\bпитон\w*\s+бот|python\s+bot|node\s*bot|\bselenium\b|\btelethon\b",
+    # менеджеры по продажам / маркетинг / трафик
+    r"\bменеджер\w*\s+по\s+продаж|\bменеджер\w*\s+(?:в|по)\s+(?:отдел|продаж|маркет)",
+    r"\bмаркетолог\w*|\bтаргетолог\w*|\bмедиабайер\w*|\bтрафик\w*\b|\bарбитражник\w*",
+    r"настройк\w+\s+(?:реклам|google\s*ads|facebook\s*ads|яндекс\s*директ)",
+    r"\bgoogle\s+ads\b|\bяндекс\s*директ\b|\bfacebook\s+ads\b|\bтаргет\w*\b",
+    # не мой профиль: видео/фото/3D/полиграфия/копирайт
+    r"\bвидеомонтаж\w*|\bмонтаж\w*\s+видео|\bмонтажер\w*|\bвидеограф\w*|\bвидеооператор\w*",
+    r"\bфотограф\w*|\bретуш\w*|\bфотошоп\w*",
+    r"\b3d[\s-]?(?:модел|визуализац|анимац|художник)|\bаниматор\w*",
+    r"\bкопирайтер\w*|\bредактор\w*\s+текст|\bсценарист\w*",
+    r"\bпереводчик\w*|\bюрист\w*|\bбухгалтер\w*",
+    r"\bsmm\w*|\bсторисмейкер\w*|\bконтент[\s-]?мейкер\w*",
+    # мобильная/бекенд разработка
+    r"\bмобильн\w+\s+приложен\w*|\bandroid\w*\s+разработ|\bios\w*\s+разработ",
+    r"\bbackend\w*|\bбекенд\w*|\bdevops\w*|\bсистемн\w+\s+администратор",
+]
+
+# Явно «сайт» — должен быть хотя бы один такой маркер, чтобы лид считался нашим
+EXPLICIT_SITE_PATTERNS = [
+    r"\bсайт\w*", r"\bлендинг\w*", r"\bлэндинг\w*", r"\bлендос\w*",
+    r"\bwebsite\b", r"\bweb\s*site\b", r"\blanding\s*page\b", r"\bwebpage\b", r"\bweb\s+page\b",
+    r"\bредизайн\w*", r"\bredesign\b", r"\brevamp\b", r"\brebrand\b", r"ребе\w*ндинг",
+    r"\bframer\b|фреймер", r"\bwebflow\b|вебфлоу",
+    r"\bвеб[\s-]?дизайн\w*", r"\bweb\s*design\w*", r"\bwebdesign\w*",
+    r"\bверстк\w*", r"\bсверста\w*",
+    r"одностраничник\w*", r"\bui[/\s-]?ux\b|\bux[/\s-]?ui\b",
+    r"\bdomain\b|\bдомен\w*",
+]
+
+# Сильные признаки того, что заказ именно про сайт/лендинг (а не «на сайте» вскользь)
+STRONG_SITE_WORK_PATTERNS = [
+    r"лендинг|лэндинг|лендос|одностраничник",
+    r"landing\s*page|\blanding\b",
+    r"\bframer\b|фреймер|\bwebflow\b|вебфлоу",
+    r"редизайн|redesign|revamp|rebrand|ребе\w*ндинг",
+    r"верстк|сверста|вёрстк",
+    r"веб[\s-]?дизайн|web\s*design|webdesign",
+    r"\bui[/\s-]?ux\b|\bux[/\s-]?ui\b|figma",
+    r"сайт\s+под\s+ключ|новый\s+сайт|сайт\s+для|сайт\s+компании\s+(?:нужен|сделать|разработать)",
+    r"(?:сделать|создать|разработать|собрать|нужен|нужна)\s+(?:\w+\s+){0,2}сайт",
+]
+
+# Свежесть: годы в тексте, которые означают «старое объявление»
+STALE_YEAR_TOLERANCE_BUFFER = 0  # текущий год и прошлый считаются свежими
+
+# Признаки того, что старое объявление всё ещё активно
+STILL_ACTIVE_PATTERNS = [
+    r"\bstill\s+(?:looking|hiring|need|open|available|searching)\b",
+    r"\bstill\s+relevant\b|\brepost\w*\b|\bre-?post\b",
+    r"\bактуальн\w*|\bв\s+силе\b|\bпродолжа\w*\s+(?:искать|поиск)",
+    r"\bupd(?:ate)?\b|\bобновлен\w*",
+    r"\bopen\s+position\b|\bstill\s+open\b|\bopen\s+to\b",
+    r"\bищу\s+(?:до\s+сих\s+пор|всё\s+ещё)\b",
+]
+
+# Явно истёкшее объявление
+EXPIRED_PATTERNS = [
+    r"\bposition\s+(?:has\s+been\s+)?filled\b|\bвакансия\s+закрыта\b",
+    r"\bno\s+longer\s+(?:looking|available|hiring)\b",
+    r"\balready\s+(?:hired|found)\b|\bуже\s+нашли\b|\bисполнитель\s+найден\b",
+    r"\bпозиция\s+закрыта\b|\bзаказ\s+закрыт\b|\bзаявка\s+закрыта\b|\bтема\s+закрыта\b",
+    r"\b(?:expired|закрыто)\b",
+]
+
+# Сайт на Tilda/конструкторе, который пользователь НЕ делает
+TILDA_PATTERNS = [
+    r"\btilda\b|\bтильд[аеуыой]\b|\btilda\.(?:ws|cc)\b",
+]
+
+# Явный запрет конструктора в заказе («только не тильда»)
+TILDA_EXCEPTION_PATTERNS = [
+    r"(?:не|без)\s+(?:на\s+)?тильд\w*",
+    r"только\s+(?:не\s+)?(?:framer|фреймер)",
+]
+
+MONTHS_RU = {
+    "январ": 1, "феврал": 2, "март": 3, "апрел": 4, "ма": 5, "июн": 6,
+    "июл": 7, "август": 8, "сентябр": 9, "октябр": 10, "ноябр": 11, "декабр": 12,
+}
+MONTHS_EN = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def normalize_less_than_year(no_older_than_days: Optional[int] = None) -> int:
+    """Максимальный возраст объявления в днях."""
+    if no_older_than_days is not None:
+        return no_older_than_days
+    return MAX_LEAD_AGE_DAYS
+
+
+def parse_lead_date(text: str) -> Optional[datetime]:
+    """Ищет в тексте дату публикации/обновления (рус. и англ. форматы)."""
+    if not text:
+        return None
+    t = text
+
+    # 1) ISO / числовой: 2026-11-24, 24.11.2026, 11/24/2026
+    m = re.search(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", t)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    m = re.search(r"\b(\d{1,2})[./](\d{1,2})[./](20\d{2})\b", t)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        # 11/24/2026 — американский порядок
+        if mo > 12 and d <= 12:
+            d, mo = mo, d
+        try:
+            return datetime(y, mo, d, tzinfo=timezone.utc)
+        except ValueError:
+            return None
+
+    # 2) «24 ноября 2026» / «August 22, 2024» / «Aug 22 2024»
+    for months, is_ru in ((MONTHS_RU, True), (MONTHS_EN, False)):
+        for stem, num in months.items():
+            if is_ru:
+                pat = rf"(\d{{1,2}})\s+{stem}\w*\s*,?\s*(20\d{{2}})"
+            else:
+                pat = rf"\b{stem}\w*\s+(\d{{1,2}})\s*,?\s*(20\d{{2}})"
+            m = re.search(pat, t, re.I)
+            if m:
+                d, y = int(m.group(1)), int(m.group(2))
+                try:
+                    return datetime(y, num, d, tzinfo=timezone.utc)
+                except ValueError:
+                    pass
+
+    # 3) только год — берём максимальный упомянутый
+    years = [int(y) for y in re.findall(r"\b(20\d{2})\b", t)]
+    years = [y for y in years if 2000 <= y <= datetime.now(timezone.utc).year + 1]
+    if years:
+        y = max(years)
+        # считаем «серединой года», чтобы не отсечь свежее объявление
+        return datetime(y, 12, 31, tzinfo=timezone.utc)
+    return None
+
+
+def is_too_old(text: str, max_age_days: Optional[int] = None) -> Tuple[bool, str]:
+    """
+    Возвращает (слишком старое?, причина).
+    Правило: если в тексте есть дата старше лимита — режем.
+    Если старое, но есть признаки «всё ещё ищу» — оставляем.
+    """
+    if any(re.search(p, text, re.I) for p in EXPIRED_PATTERNS):
+        return True, "объявление закрыто/истекло"
+
+    dt = parse_lead_date(text)
+    if dt is None:
+        return False, ""
+
+    days = normalize_less_than_year(max_age_days)
+    now = datetime.now(timezone.utc)
+    age = (now - dt).days
+    if age <= days:
+        return False, ""
+
+    if any(re.search(p, text, re.I) for p in STILL_ACTIVE_PATTERNS):
+        return False, ""  # старое, но подтверждено активное
+
+    if age > 365 * 2:
+        return True, f"объявление от {dt:%m.%Y} — ему больше 2 лет"
+    return True, f"объявление от {dt:%m.%Y} — старше {days} дней"
+
+
+def mentions_tilda(text: str) -> bool:
+    """Заказ на Tilda/тильду — пользователь такие не берёт."""
+    if any(re.search(p, text, re.I) for p in TILDA_EXCEPTION_PATTERNS):
+        return False
+    return any(re.search(p, text, re.I) for p in TILDA_PATTERNS)
+
+
+def is_relevant_work(text: str) -> Tuple[bool, str]:
+    """
+    Отсекает всё, что не дизайн сайтов и не лёгкие задачи по сайту:
+    чат-боты, CRM, менеджеры по продажам, таргет, видео, копирайт.
+
+    Ключевое: слово «сайт» само по себе ничего не значит —
+    «бот должен общаться ... и на сайте» или «ролики для сайта компании»
+    это НЕ заказ на сайт. Поэтому смотрим на сильные признаки
+    (лендинг, редизайн, вёрстка, Framer, веб-дизайн, «сделать сайт»).
+    """
+    not_my = sum(1 for p in NOT_MY_WORK_PATTERNS if re.search(p, text, re.I))
+    strong_site = sum(1 for p in STRONG_SITE_WORK_PATTERNS if re.search(p, text, re.I))
+
+    if not_my and not strong_site:
+        return False, "не по профилю: это не сайт/лендинг"
+    if not_my >= 2 and strong_site == 0:
+        return False, "не по профилю: это не сайт/лендинг"
+    if any(re.search(p, text, re.I) for p in EXPLICIT_SITE_PATTERNS):
+        return True, ""
+    if not_my:
+        return False, "не по профилю: это не сайт/лендинг"
+    return True, ""
+
+
 # --- Мусор не по сайтам (фото/видео/полиграфия/3D/стикеры) ---
 NON_WEBSITE_JUNK_PATTERNS = [
     r"wildberries|вайлдберриз|озон|карточ\w+\s+(?:товар|вб|wb|для\s+маркетплейс)",
@@ -363,6 +573,10 @@ class LeadItem:
     site_url: str = ""
     # Какие ссылки проверять на «сайт» (заполняется источником)
     site_urls: List[str] = field(default_factory=list)
+    # Когда объявление опубликовано (если источник отдал дату)
+    published: Optional[datetime] = None
+    # Отпечаток содержимого — защита от повторов
+    fingerprint: str = ""
 
 
 def evaluate_website_lead(
@@ -392,6 +606,20 @@ def evaluate_website_lead(
     if any(re.search(pat, lower_with_urls) for pat in GERMAN_MARKET_STOP_PATTERNS):
         return False, -100, []
     if any(re.search(pat, lower_with_urls) for pat in NON_BUYER_INTENT_PATTERNS):
+        return False, -100, []
+
+    # ===== ТОЛЬКО АКТУАЛЬНОЕ: старое объявление не присылаем =====
+    too_old, why_old = is_too_old(combined)
+    if too_old:
+        return False, -100, []
+
+    # ===== НЕ ПО ПРОФИЛЮ: чат-боты, CRM, менеджеры, таргет, видео =====
+    relevant, why_not = is_relevant_work(combined)
+    if not relevant:
+        return False, -100, []
+
+    # ===== TILDA: не делаю, поэтому заказы на Tilda не присылаем =====
+    if mentions_tilda(combined):
         return False, -100, []
 
     # ===== МЯГКИЙ СКОРИНГ =====
@@ -944,6 +1172,21 @@ async def discover_hidden_website(
 # ПАМЯТЬ ПРОСМОТРЕННЫХ ЛИДОВ (SQLite)
 # =====================================================================
 
+def lead_fingerprint(text: str) -> str:
+    """
+    Отпечаток содержимого, чтобы один и тот же заказ из разных каналов
+    (или перепост) не приходил дважды.
+    """
+    low = (text or "").lower()
+    low = re.sub(r"https?://\S+", " ", low)
+    low = re.sub(r"@[a-z0-9_]+", " ", low)
+    low = re.sub(r"[^a-zа-яё0-9 ]", " ", low)
+    words = [w for w in low.split() if len(w) > 3]
+    # самые «смысловые» слова — начало текста важнее
+    core = " ".join(sorted(set(words))[:60])
+    return hashlib.md5(core.encode("utf-8", "ignore")).hexdigest()
+
+
 class SeenStore:
     """
     Память устроена в 2 слоя:
@@ -956,7 +1199,7 @@ class SeenStore:
 
     # Версия логики: при её смене память прошлых находок сбрасывается один раз,
     # чтобы после обновления фильтра пришли заявки, которые раньше отсекались.
-    LOGIC_VERSION = "2"
+    LOGIC_VERSION = "3"
 
     def __init__(self, db_path: Path):
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -970,6 +1213,10 @@ class SeenStore:
         )
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS fingerprints ("
+            "fp TEXT PRIMARY KEY, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
         )
         self.conn.commit()
 
@@ -997,8 +1244,20 @@ class SeenStore:
         self.conn.execute("INSERT OR IGNORE INTO seen (uid) VALUES (?)", (uid,))
         self.conn.commit()
 
+    def is_duplicate(self, fp: str) -> bool:
+        if not fp:
+            return False
+        cur = self.conn.execute("SELECT 1 FROM fingerprints WHERE fp = ?", (fp,))
+        return cur.fetchone() is not None
+
+    def mark_fingerprint(self, fp: str) -> None:
+        if fp:
+            self.conn.execute("INSERT OR IGNORE INTO fingerprints (fp) VALUES (?)", (fp,))
+            self.conn.commit()
+
     def reset(self) -> None:
         self.conn.execute("DELETE FROM seen")
+        self.conn.execute("DELETE FROM fingerprints")
         self.conn.execute("DELETE FROM site_cache")
         self.conn.commit()
 
@@ -1099,7 +1358,17 @@ def format_telegram_html(lead: LeadItem) -> str:
     fit_str = describe_fit(lead.fit_percent)
     reasons = _concrete_reasons(lead)
 
-    header_lines = [
+    header_lines = []
+    if lead.published:
+        age_days = (datetime.now(timezone.utc) - lead.published).days
+        if age_days <= 1:
+            age_str = "сегодня"
+        elif age_days < 30:
+            age_str = f"{age_days} дн. назад"
+        else:
+            age_str = f"{lead.published:%d.%m.%Y}"
+        header_lines.append(f"📅 <b>Опубликовано:</b> {html.escape(age_str)}")
+    header_lines = header_lines + [
         f"<b>{html.escape(badges_str)}</b>",
         f"🎯 <b>Насколько это конкретно подходит:</b> {html.escape(fit_str)} — {html.escape(reasons)}",
         f"📡 <b>Источник:</b> {html.escape(lead.source)}",
@@ -1124,8 +1393,6 @@ def format_telegram_html(lead: LeadItem) -> str:
         contact_bits.append(f"👤 <b>Контакт:</b> {html.escape(smart_trim(lead.contact, 300))}")
     if lead.site_url:
         contact_bits.append(f"🌐 <b>Их сайт:</b> <a href=\"{html.escape(lead.site_url, quote=True)}\">{html.escape(lead.site_url)}</a>")
-    if MY_PORTFOLIO_URL:
-        contact_bits.append(f"🎨 <b>Моё портфолио:</b> <a href=\"{html.escape(MY_PORTFOLIO_URL, quote=True)}\">{html.escape(MY_PORTFOLIO_URL)}</a>")
     contact_bits.append(f"🔗 <a href=\"{html.escape(lead.url, quote=True)}\">Открыть оригинал</a>")
     parts.append("\n".join(contact_bits))
 
@@ -1145,6 +1412,8 @@ def _console_lead(lead: LeadItem) -> None:
     if lead.title:
         print(f"Заголовок          : {smart_trim(lead.title, 200)}")
     print(f"Текст              : {smart_trim(lead.body, 400)}")
+    if lead.published:
+        print(f"Опубликовано       : {lead.published:%d.%m.%Y}")
     print(f"Контакт            : {lead.contact}")
     print(f"Ссылка             : {lead.url}")
     print("=" * 74)
@@ -1594,6 +1863,8 @@ async def fetch_reddit_arcticshift(
                 contact=f"u/{author} — Личка: {dm_url}",
                 badges=badges,
                 fit_percent=fit,
+                published=datetime.fromtimestamp(created_utc, tz=timezone.utc) if created_utc else None,
+                fingerprint=lead_fingerprint(f"{title} {selftext}"),
             )
             lead.site_urls = extract_site_urls(selftext)
             leads.append(lead)
@@ -1860,14 +2131,17 @@ async def fetch_public_tg_channels(
                 continue
             seen_posts.add(post_slug)
 
+            post_dt: Optional[datetime] = None
             time_el = msg_div.select_one("time")
             if time_el and time_el.get("datetime"):
                 try:
-                    dt = datetime.fromisoformat(time_el["datetime"])
-                    if dt < cutoff_dt:
+                    post_dt = datetime.fromisoformat(time_el["datetime"])
+                    if post_dt.tzinfo is None:
+                        post_dt = post_dt.replace(tzinfo=timezone.utc)
+                    if post_dt < cutoff_dt:
                         continue
                 except ValueError:
-                    pass
+                    post_dt = None
 
             txt_el = msg_div.select_one(".tgme_widget_message_text")
             if not txt_el:
@@ -1931,6 +2205,8 @@ async def fetch_public_tg_channels(
                     contact=contact_str,
                     badges=badges,
                     fit_percent=fit,
+                    published=post_dt,
+                    fingerprint=lead_fingerprint(clean_block),
                 )
                 lead.site_urls = extract_site_urls(clean_block + "\n" + " ".join(extra_links))
                 leads.append(lead)
@@ -1967,6 +2243,31 @@ async def fetch_web3_freelance_boards(
         except Exception:
             return None
 
+    async def _fetch_lx_date(url: str) -> Optional[datetime]:
+        """Дата публикации и статус вакансии с самой страницы LaborX."""
+        try:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    return None
+                html_text = await r.text(errors="ignore")
+        except Exception:
+            return None
+        low = html_text.lower()
+        # вакансия закрыта/снята — не присылаем вовсе
+        if re.search(r'"status"\s*:\s*"(?:closed|archived|expired|cancelled)"', low) or re.search(
+            r"\b(?:no\s+longer\s+available|job\s+is\s+closed|position\s+filled)\b", low
+        ):
+            return datetime(1970, 1, 1, tzinfo=timezone.utc)
+        m = re.search(r'"publishedAt"\s*:\s*"([^"]+)"', html_text) or re.search(
+            r'"createdAt"\s*:\s*"([^"]+)"', html_text
+        ) or re.search(r'<time[^>]+datetime="([^"]+)"', html_text)
+        if m:
+            try:
+                return datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
+            except ValueError:
+                return None
+        return None
+
     lx_pages = await asyncio.gather(*(_fetch_lx(u) for u in lx_urls))
     for phtml in lx_pages:
         if not phtml:
@@ -2002,7 +2303,23 @@ async def fetch_web3_freelance_boards(
                 fit_percent=min(fit + 8, 99),
             )
             lead.site_urls = extract_site_urls(card_text)
+            lead.published = parse_lead_date(card_text)
             leads.append(lead)
+
+    # Проверяем дату и статус каждой вакансии на её странице
+    if leads:
+        dates = await asyncio.gather(*(_fetch_lx_date(l.url) for l in leads))
+        fresh_leads: List[LeadItem] = []
+        now = datetime.now(timezone.utc)
+        for lead, dt in zip(leads, dates):
+            if dt and dt.year == 1970:
+                continue  # вакансия закрыта
+            if dt:
+                lead.published = dt
+                if (now - dt).days > MAX_LEAD_AGE_DAYS:
+                    continue  # старше года — неактуально
+            fresh_leads.append(lead)
+        leads = fresh_leads
 
     try:
         async with session.get(
@@ -2023,6 +2340,17 @@ async def fetch_web3_freelance_boards(
                     ):
                         continue
                     url = f"https://earn.superteam.fun/listings/{ltype}/{slug}/"
+                    st_dt = None
+                    for key in ("publishedAt", "createdAt", "deadline", "updatedAt"):
+                        val = it.get(key)
+                        if isinstance(val, str) and val:
+                            try:
+                                st_dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+                                break
+                            except ValueError:
+                                continue
+                    if st_dt and (datetime.now(timezone.utc) - st_dt).days > MAX_LEAD_AGE_DAYS:
+                        continue
                     leads.append(
                         LeadItem(
                             uid=f"superteam:{slug}",
@@ -2037,6 +2365,8 @@ async def fetch_web3_freelance_boards(
                             contact=url,
                             badges=["💎 SOLANA/USDC", "🌐 НУЖЕН САЙТ", "✍️ ТОЛЬКО ПЕРЕПИСКА"],
                             fit_percent=88,
+                            published=st_dt,
+                            fingerprint=lead_fingerprint(title),
                         )
                     )
     except Exception:
@@ -2067,16 +2397,31 @@ async def dispatch_leads(
     elapsed: float,
 ) -> None:
     new_count = 0
-    # Сначала самые подходящие
-    matched_leads = sorted(matched_leads, key=lambda l: l.fit_percent, reverse=True)
+    dups = 0
+    # Сначала самые подходящие, свежие — вперёд
+    matched_leads = sorted(
+        matched_leads,
+        key=lambda l: (l.fit_percent, l.published.timestamp() if l.published else 0),
+        reverse=True,
+    )
+    in_batch: Set[str] = set()
     for lead in matched_leads:
         if new_count >= MAX_LEADS_PER_SOURCE_PER_CYCLE:
             break
         if store.is_seen(lead.uid):
             continue
+        # Один и тот же заказ в разных каналах / перепост
+        fp = lead.fingerprint or lead_fingerprint(f"{lead.title} {lead.body}")
+        lead.fingerprint = fp
+        if fp in in_batch or store.is_duplicate(fp):
+            dups += 1
+            store.mark_seen(lead.uid)  # больше не проверять этот uid
+            continue
+        in_batch.add(fp)
         sent = await send_telegram_alert(session, lead)
         if sent:
             store.mark_seen(lead.uid)
+            store.mark_fingerprint(fp)
             new_count += 1
         else:
             # Связи нет: не долбим Telegram 25 раз подряд, лиды подождут в памяти
@@ -2086,8 +2431,10 @@ async def dispatch_leads(
             break
         await asyncio.sleep(0.8)
 
-    already = len(matched_leads) - new_count
+    already = len(matched_leads) - new_count - dups
     extra = f" (уже присылал ранее: {already})" if already > 0 else ""
+    if dups:
+        extra += f" (дублей отсечено: {dups})"
     log.info(
         "%s: проверено %d → подошло %d → НОВЫХ отправлено %d%s (%.1f сек)",
         label, scanned, len(matched_leads), new_count, extra, elapsed,
@@ -2192,7 +2539,25 @@ FILTER_CASES: List[Tuple[str, bool]] = [
     ("Добрый день! Нужен сайт для кофейни, простой на 3 страницы, сколько будет стоить?", True),
     ("Нужен лендинг для SaaS, бюджет обсуждаем, без созвонов только текст", True),
     ("Ребята, посоветуйте толкового веб-дизайнера на лендинг", True),
-    ("Есть сайт на Tilda, но он устарел — нужен редизайн, платим в USDT", True),
+    ("Есть сайт на Tilda, но он устарел — нужен редизайн, платим в USDT", False),
+    # ===== НОВОЕ: релевантность, свежесть, Tilda =====
+    # фото 2: заказ на Tilda — не берём
+    ("#ищу #сайт #кейс кто сделает сайт на тильде. Надо чтобы работал как интернет магазин, "
+     "корзина и оплаты. Уже есть готовый макет. Можно новичка. Бюджет небольшой", False),
+    # фото 4: чат-бот для отеля, сайт упомянут вскользь → не наш профиль
+    ("Ищу разработчика чат-бота для бронирования отеля с интеграцией в amoCRM. Бот должен общаться "
+     "с гостями в Telegram, WhatsApp, VK и на сайте, уточнять даты, показывать свободные номера. "
+     "Бюджет 50000 р. Жду ваши предложения", False),
+    # фото 5: менеджер по продажам, сайт только упомянут
+    ("#ищу #менеджер Ищут менеджера по продажам Google Ads. Умеешь начинать разговор в Telegram "
+     "и довести его до сделки? Находить клиентов в Telegram, на форумах. Тестировать новые площадки. "
+     "Фикс + процент от продаж", False),
+    # таргетолог / видео / копирайтер
+    ("Нужен таргетолог для продвижения, сайт уже готов, работаем по договору", False),
+    ("Нужен видеомонтажер, рекламные ролики для сайта компании", False),
+    # реальный дизайн сайта по-прежнему проходит
+    ("Нужен лендинг для SaaS, бюджет обсуждаем, без созвонов только текст", True),
+    ("Need a modern landing page redesign for my SaaS website, pay in USDT", True),
     # --- ДОЛЖНО ОТСЕЧЬСЯ ---
     ("делаю сайты на тильде, обращайтесь", False),
     ("[For Hire] I design landing pages in Framer, $500", False),
@@ -2231,6 +2596,44 @@ def run_offline_selftest() -> int:
         if got != expected:
             fails += 1
         print(f"[{mark}] {text[:50]!r} -> {got}")
+
+    print("\n--- Только актуальные объявления (не старше года) ---")
+    date_cases = [
+        ("Yuliya Bahachova (0) August 22, 2024 Embedded a Strapi CMS. Need website changes", True),
+        ("Milutin Milicevic (0) January 26, 2023 I am looking for Graphic designer", True),
+        ("Нужен лендинг. Опубликовано 24.11.2026, бюджет 300 USDT", False),
+        ("Нужен сайт для кофейни, 2026-11-20, оплата в USDT", False),
+        ("Нужен сайт. Объявление от 05.03.2025, но всё ещё актуально, ищу исполнителя", False),
+        ("Need a landing page. Posted March 3, 2024. Still looking for someone", False),
+        ("Вакансия закрыта, исполнитель найден. Нужен был сайт", True),
+    ]
+    for text, expect_old in date_cases:
+        old, why = is_too_old(text)
+        mark = "OK  " if old == expect_old else "FAIL"
+        if old != expect_old:
+            fails += 1
+        print(f"[{mark}] {'отсечь' if old else 'оставить':8} | {why or '—':38} | {text[:52]}")
+
+    print("\n--- Дедупликация одинаковых заказов ---")
+    a = lead_fingerprint("Нужен лендинг для крипто-проекта, бюджет 500 USDT, пишите @client")
+    b = lead_fingerprint("Нужен лендинг для крипто-проекта, бюджет 500 USDT, пишите @other_manager")
+    c = lead_fingerprint("Need a landing page for my NFT collection, dm me")
+    print(f"[{'OK  ' if a == b else 'FAIL'}] один заказ из двух каналов -> одинаковый отпечаток")
+    if a != b:
+        fails += 1
+    print(f"[{'OK  ' if a != c else 'FAIL'}] разные заказы -> разные отпечатки")
+    if a == c:
+        fails += 1
+
+    print("\n--- Портфолио в карточке убрано ---")
+    sample = LeadItem(uid="x", source="test", title="", body="Нужен лендинг для Web3 проекта",
+                      url="https://example.com", contact="@user",
+                      badges=["🌐 НУЖЕН САЙТ"], fit_percent=90)
+    card = format_telegram_html(sample)
+    has_portfolio = "портфолио" in card.lower()
+    print(f"[{'OK  ' if not has_portfolio else 'FAIL'}] в карточке нет «Моё портфолио»")
+    if has_portfolio:
+        fails += 1
 
     print("\n--- Проверка ключевых текстов-заглушек ---")
     placeholder_cases = [
