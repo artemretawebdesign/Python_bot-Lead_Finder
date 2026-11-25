@@ -29,7 +29,9 @@ import html
 import logging
 import os
 import re
+import socket
 import sqlite3
+import ssl
 import sys
 import time
 import urllib.parse
@@ -43,6 +45,19 @@ from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 load_dotenv(override=True)
+
+# Windows-консоль по умолчанию cp1251/cp866 и падает на эмодзи.
+# Переключаем вывод в UTF-8, иначе в логах появляются кракозябры.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    except Exception:
+        pass
+if os.name == "nt":
+    try:
+        os.system("")  # включает обработку ANSI / UTF-8 в cmd
+    except Exception:
+        pass
 
 logging.basicConfig(
     level=logging.INFO,
@@ -82,6 +97,8 @@ DEFAULT_SUBREDDITS = (
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OWNER_CHAT_ID = os.getenv("OWNER_CHAT_ID", "").strip()
+# Можно указать несколько ID через запятую: себе и, например, второму аккаунту.
+OWNER_CHAT_IDS: List[str] = [c.strip() for c in re.split(r"[,;\s]+", OWNER_CHAT_ID) if c.strip()]
 MY_PORTFOLIO_URL = os.getenv("MY_PORTFOLIO_URL", "").strip()
 
 MAX_POST_AGE_DAYS = int(os.getenv("MAX_POST_AGE_DAYS", "7"))
@@ -136,6 +153,13 @@ ENABLE_WEB3_BOARDS = os.getenv("ENABLE_WEB3_BOARDS", "true").lower() == "true"
 WEB3_BOARDS_POLL_SECONDS = int(os.getenv("WEB3_BOARDS_POLL_SECONDS", "240"))
 
 # Оффер/условия работы: без жёстких чисел и без созвонов.
+# Ретраи отправки в Telegram (VPN/прокси часто «икает»)
+TG_SEND_RETRIES = int(os.getenv("TG_SEND_RETRIES", "4"))
+TG_SEND_TIMEOUT = int(os.getenv("TG_SEND_TIMEOUT", "30"))
+# Прокси для Telegram, если провайдер блокирует api.telegram.org,
+# например socks5://127.0.0.1:1080 или http://127.0.0.1:8080
+TG_PROXY = os.getenv("TG_PROXY", "").strip()
+
 WORK_STYLE = os.getenv(
     "WORK_STYLE",
     "оплата в крипте (USDT/USDC), только переписка в чате, без созвонов, объём и сроки обсуждаемы",
@@ -978,6 +1002,15 @@ class SeenStore:
         self.conn.execute("DELETE FROM site_cache")
         self.conn.commit()
 
+    def forget_last(self, count: int = 30) -> int:
+        """Забывает N последних «отправленных», чтобы прислать их заново."""
+        cur = self.conn.execute("SELECT uid FROM seen ORDER BY rowid DESC LIMIT ?", (max(1, count),))
+        uids = [r[0] for r in cur.fetchall()]
+        for uid in uids:
+            self.conn.execute("DELETE FROM seen WHERE uid = ?", (uid,))
+        self.conn.commit()
+        return len(uids)
+
     # ---------- кэш проверки сайтов ----------
     def get_site(self, host: str) -> Optional["SiteCheck"]:
         if not host:
@@ -1099,42 +1132,271 @@ def format_telegram_html(lead: LeadItem) -> str:
     return "\n\n".join(parts)
 
 
+TELEGRAM_WARNED: Set[str] = set()
+
+
+def _console_lead(lead: LeadItem) -> None:
+    print("\n" + "=" * 74)
+    print(f"[Lead Finder] {' · '.join(lead.badges)}")
+    print(f"Насколько это конкретно подходит : {describe_fit(lead.fit_percent)} — {_concrete_reasons(lead)}")
+    print(f"Источник           : {lead.source}")
+    if lead.site_status:
+        print(f"Проверка сайта     : {lead.site_status}")
+    if lead.title:
+        print(f"Заголовок          : {smart_trim(lead.title, 200)}")
+    print(f"Текст              : {smart_trim(lead.body, 400)}")
+    print(f"Контакт            : {lead.contact}")
+    print(f"Ссылка             : {lead.url}")
+    print("=" * 74)
+
+
+def _friendly_tg_error(exc_or_status) -> str:
+    """Переводит сетевую ошибку в понятную инструкцию."""
+    text = str(exc_or_status)
+    low = text.lower()
+    if isinstance(exc_or_status, int):
+        if exc_or_status == 401:
+            return "BOT_TOKEN неверный или отозван — проверь токен в .env"
+        if exc_or_status == 400:
+            return "Telegram ответил 400: чат не найден. Проверь OWNER_CHAT_ID и нажми Start у бота"
+        if exc_or_status == 403:
+            return "Telegram ответил 403: бот заблокирован — разблокируй его в чате"
+        if exc_or_status == 429:
+            return "Telegram просит подождать (слишком часто)"
+        return f"Telegram ответил кодом {exc_or_status}"
+    if "name or service not known" in low or "nodename" in low or "недоступно" in low:
+        return "DNS не находит api.telegram.org — включи VPN или укажи TG_PROXY"
+    if "timed out" in low or "timeout" in low:
+        return "таймаут соединения с Telegram — включи VPN или укажи TG_PROXY"
+    if "certificate" in low or "ssl" in low:
+        return "проблема с SSL-сертификатом (обычно VPN/антивирус) — отключи перехват SSL или включи другой VPN"
+    return text
+
+
+def _warn_tg_blocked(reason: str) -> None:
+    """Пишет подсказку один раз, а не на каждый лид."""
+    if "telegram_blocked" in TELEGRAM_WARNED:
+        return
+    TELEGRAM_WARNED.add("telegram_blocked")
+    log.error("=" * 70)
+    log.error("Telegram НЕДОСТУПЕН: %s", reason)
+
+    if "BOT_TOKEN" in reason or "401" in reason or "400" in reason or "403" in reason:
+        log.error("Это ошибка настроек, а не сети. Проверь в .env:")
+        log.error("  • BOT_TOKEN — скопируй заново у @BotFather (/mybots → API Token)")
+        log.error("  • OWNER_CHAT_ID — узнай у @userinfobot, только цифры")
+        log.error("  • обязательно нажми Start в чате со своим ботом")
+        log.error("Проверка одной командой: python bot.py --check-tg")
+    else:
+        log.error("Что делать (обычно помогает первое):")
+        log.error("  1) включи VPN и перезапусти бота;")
+        log.error("  2) если VPN уже включён — пропиши его прокси в .env:")
+        log.error("       TG_PROXY=socks5://127.0.0.1:1080")
+        log.error("     (или http://127.0.0.1:8080 — порт смотри в настройках VPN)")
+        log.error("  3) проверь связь: python bot.py --check-tg")
+        log.error("Лиды НЕ теряются: они копятся в памяти и уйдут сами, когда связь появится.")
+    log.error("=" * 70)
+
+
+def quick_dns_ok(host: str = "api.telegram.org") -> bool:
+    """Мгновенная проверка: резолвится ли домен Telegram вообще."""
+    try:
+        socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        return True
+    except Exception:
+        return False
+
+
+def _ssl_problem_hint() -> str:
+    """Подсказка про SSL: часто виноват антивирус или кривой VPN."""
+    try:
+        ssl.create_default_context().check_hostname = True
+        return "если ошибка SSL — отключи «проверку HTTPS» в антивирусе или смени VPN"
+    except Exception:
+        return "проблема с SSL-сертификатами в системе"
+
+
+def make_session() -> aiohttp.ClientSession:
+    """Сессия для всех запросов (прокси для Telegram задаётся отдельно)."""
+    return aiohttp.ClientSession()
+
+
+def tg_connector():
+    """
+    Коннектор для Telegram: обычный TCP или прокси из TG_PROXY.
+    socks5:// и socks4:// требуют пакет aiohttp-socks (он в requirements.txt).
+    """
+    if not TG_PROXY:
+        return None
+    if TG_PROXY.lower().startswith(("socks5://", "socks4://", "socks://")):
+        try:
+            from aiohttp_socks import ProxyConnector  # type: ignore
+            return ProxyConnector.from_url(TG_PROXY)
+        except Exception as exc:
+            log.error("Не могу использовать прокси %s: %s", TG_PROXY, exc)
+            log.error("Установи пакет: python -m pip install aiohttp-socks")
+            return None
+    return None
+
+
+async def _handle_tg_response(resp, chat_id: str = "") -> Tuple[bool, str]:
+    """
+    Разбирает ответ Telegram. Возвращает (успех, причина).
+    Причина с префиксом FATAL означает «ретраить бессмысленно».
+    """
+    if resp.status == 200:
+        if "telegram_blocked" in TELEGRAM_WARNED:
+            TELEGRAM_WARNED.discard("telegram_blocked")
+            log.info("Telegram снова доступен — отправка восстановлена.")
+        return True, ""
+    if resp.status == 429:
+        retry_after = 5
+        try:
+            data = await resp.json(content_type=None)
+            retry_after = int((data.get("parameters") or {}).get("retry_after") or 5)
+        except Exception:
+            pass
+        await asyncio.sleep(min(retry_after, 60))
+        return False, "Telegram просит подождать (лимит сообщений)"
+    body = await resp.text()
+    reason = _friendly_tg_error(resp.status)
+    log.warning("Отправка в чат %s не удалась (%s): %s", chat_id or "?", resp.status, body[:200])
+    if resp.status == 400 and chat_id:
+        return False, (
+            f"FATAL Telegram не знает получателя {chat_id}: проверь OWNER_CHAT_ID "
+            "(только цифры, нажми Start у бота)"
+        )
+    if resp.status in (400, 401, 403):
+        return False, "FATAL " + reason
+    return False, reason
+
+
 async def send_telegram_alert(session: aiohttp.ClientSession, lead: LeadItem, dry_run: bool = False) -> bool:
     if dry_run or not BOT_TOKEN or not OWNER_CHAT_ID:
-        print("\n" + "=" * 74)
-        print(f"[Lead Finder] {' · '.join(lead.badges)}")
-        print(f"Насколько это конкретно подходит : {describe_fit(lead.fit_percent)} — {_concrete_reasons(lead)}")
-        print(f"Источник           : {lead.source}")
-        if lead.site_status:
-            print(f"Проверка сайта     : {lead.site_status}")
-        if lead.title:
-            print(f"Заголовок          : {smart_trim(lead.title, 200)}")
-        print(f"Текст              : {smart_trim(lead.body, 400)}")
-        print(f"Контакт            : {lead.contact}")
-        print(f"Ссылка             : {lead.url}")
-        print("=" * 74)
+        _console_lead(lead)
         return True
 
     api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    text_html = format_telegram_html(lead)
+    delivered_any = False
+    for chat_id in (OWNER_CHAT_IDS or [OWNER_CHAT_ID]):
+        ok = await _send_to_chat(session, api_url, chat_id, text_html)
+        delivered_any = delivered_any or ok
+    return delivered_any
+
+
+async def _send_to_chat(session: aiohttp.ClientSession, api_url: str, chat_id: str, text_html: str) -> bool:
     payload = {
-        "chat_id": OWNER_CHAT_ID,
-        "text": format_telegram_html(lead),
+        "chat_id": chat_id,
+        "text": text_html,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
+
+    last_reason = "неизвестная ошибка"
+    socks_proxy = TG_PROXY.lower().startswith(("socks5://", "socks4://", "socks://")) if TG_PROXY else False
+    http_proxy = (TG_PROXY or None) if not socks_proxy else None
+
+    for attempt in range(1, max(1, TG_SEND_RETRIES) + 1):
+        try:
+            if socks_proxy:
+                conn = tg_connector()
+                if conn is None:
+                    _warn_tg_blocked("прокси socks не подключён (нужен пакет aiohttp-socks)")
+                    return False
+                async with aiohttp.ClientSession(connector=conn) as proxied:
+                    async with proxied.post(
+                        api_url, json=payload,
+                        timeout=aiohttp.ClientTimeout(total=TG_SEND_TIMEOUT),
+                    ) as resp:
+                        ok, reason = await _handle_tg_response(resp, chat_id)
+                        if ok:
+                            return True
+                        last_reason = reason
+                        if reason.startswith("FATAL"):
+                            _warn_tg_blocked(reason[6:].strip())
+                            return False
+                        continue
+            async with session.post(
+                api_url, json=payload,
+                timeout=aiohttp.ClientTimeout(total=TG_SEND_TIMEOUT),
+                proxy=http_proxy,
+            ) as resp:
+                ok, reason = await _handle_tg_response(resp, chat_id)
+                if ok:
+                    return True
+                last_reason = reason
+                if reason.startswith("FATAL"):
+                    # Ошибка конфигурации — ретраи не помогут
+                    _warn_tg_blocked(reason[6:].strip())
+                    return False
+                continue
+        except Exception as exc:
+            last_reason = _friendly_tg_error(exc)
+            if attempt < TG_SEND_RETRIES:
+                await asyncio.sleep(min(2 * attempt, 10))
+            else:
+                log.warning("Telegram недоступен: %s", last_reason)
+
+    _warn_tg_blocked(last_reason)
+    return False
+
+
+async def check_telegram(session: aiohttp.ClientSession) -> bool:
+    """Диагностика: доходит ли бот до Telegram (getMe)."""
+    if not BOT_TOKEN:
+        log.error("BOT_TOKEN не заполнен в .env")
+        return False
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getMe"
+    socks_proxy = TG_PROXY.lower().startswith(("socks5://", "socks4://", "socks://")) if TG_PROXY else False
+    if TG_PROXY:
+        log.info("Использую прокси для Telegram: %s", TG_PROXY)
     try:
-        async with session.post(api_url, json=payload, timeout=15) as resp:
-            if resp.status == 200:
-                return True
-            if resp.status == 429:
-                await asyncio.sleep(3.5)
-                retry = await session.post(api_url, json=payload, timeout=15)
-                return retry.status == 200
-            err = await resp.text()
-            log.warning("Ошибка отправки в Telegram (%s): %s", resp.status, err[:200])
+        conn = tg_connector() if socks_proxy else None
+        if socks_proxy and conn is None:
             return False
+        if socks_proxy:
+            async with aiohttp.ClientSession(connector=conn) as proxied:
+                async with proxied.get(
+                    url, timeout=aiohttp.ClientTimeout(total=TG_SEND_TIMEOUT)
+                ) as resp:
+                    return await _check_telegram_body(resp, session)
+        async with session.get(
+            url, timeout=aiohttp.ClientTimeout(total=TG_SEND_TIMEOUT), proxy=TG_PROXY or None
+        ) as resp:
+            return await _check_telegram_body(resp, session)
     except Exception as exc:
-        log.warning("Сбой отправки в Telegram: %s", exc)
+        _warn_tg_blocked(_friendly_tg_error(exc))
+        return False
+
+
+async def _check_telegram_body(resp, session: aiohttp.ClientSession) -> bool:
+    try:
+        data = await resp.json(content_type=None)
+        if resp.status == 200 and data.get("ok"):
+            user = data.get("result") or {}
+            log.info("Telegram OK: бот @%s найден.", user.get("username"))
+            if OWNER_CHAT_ID:
+                log.info("OWNER_CHAT_ID: %s — отправляю тестовое сообщение…", OWNER_CHAT_ID)
+                test = LeadItem(
+                    uid="selftest",
+                    source="Проверка связи",
+                    title="Lead Finder на связи",
+                    body="Это тестовое сообщение. Если ты его видишь — уведомления работают.",
+                    url="https://t.me",
+                    contact="—",
+                    badges=["✅ ТЕСТ СВЯЗИ"],
+                    fit_percent=100,
+                )
+                ok = await send_telegram_alert(session, test)
+                log.info("Тестовое сообщение: %s", "доставлено ✅" if ok else "не доставлено ❌")
+                return ok
+            return True
+        log.error("Telegram ответил: %s", _friendly_tg_error(resp.status))
+        log.error("Ответ: %s", str(data)[:300])
+        return False
+    except Exception as exc:
+        _warn_tg_blocked(_friendly_tg_error(exc))
         return False
 
 
@@ -1812,6 +2074,12 @@ async def dispatch_leads(
         if sent:
             store.mark_seen(lead.uid)
             new_count += 1
+        else:
+            # Связи нет: не долбим Telegram 25 раз подряд, лиды подождут в памяти
+            waiting = len(matched_leads) - new_count
+            log.warning("%s: связь с Telegram пропала — %d лидов остаются в памяти до следующего цикла.",
+                        label, waiting)
+            break
         await asyncio.sleep(0.8)
 
     already = len(matched_leads) - new_count
@@ -1997,10 +2265,18 @@ async def main() -> None:
     parser.add_argument("--audit", metavar="URL", help="Проверить конкретный сайт: есть он или нет")
     parser.add_argument("--once", action="store_true", help="Один проход по всем источникам и выход")
     parser.add_argument("--reset", action="store_true", help="Очистить память seen_leads.db")
+    parser.add_argument("--resend", type=int, metavar="N",
+                        help="Забыть N последних лидов и прислать их заново (по умолчанию 30)")
+    parser.add_argument("--check-tg", action="store_true", help="Проверить связь с Telegram и прислать тест")
     args = parser.parse_args()
 
     if args.selftest:
         sys.exit(run_offline_selftest())
+
+    if args.check_tg:
+        async with aiohttp.ClientSession() as session:
+            ok = await check_telegram(session)
+        sys.exit(0 if ok else 1)
 
     if args.audit:
         await run_audit(args.audit)
@@ -2015,14 +2291,35 @@ async def main() -> None:
         store.reset()
         log.info("Lead Finder: память очищена!")
 
+    resend_mode = args.resend is not None
+    if resend_mode:
+        n = store.forget_last(args.resend if args.resend > 0 else 30)
+        log.info("Lead Finder: забыл %d последних лидов — сейчас пришлю их заново.", n)
+
+    if BOT_TOKEN and OWNER_CHAT_ID and not quick_dns_ok():
+        log.error("=" * 70)
+        log.error("DNS не находит api.telegram.org — похоже, Telegram заблокирован без VPN.")
+        log.error("Лиды будут копиться и уйдут сами, как только появится связь.")
+        log.error("Включи VPN или укажи TG_PROXY в .env (например socks5://127.0.0.1:1080).")
+        log.error("=" * 70)
+
     if not BOT_TOKEN or not OWNER_CHAT_ID:
         log.warning("Lead Finder: в .env не заполнены BOT_TOKEN / OWNER_CHAT_ID — вывод идёт в консоль!")
     else:
         log.info("Lead Finder запущен! Уведомления активны (Telegram ID: %s).", OWNER_CHAT_ID)
     log.info("Оффер: %s", WORK_STYLE)
+    if len(OWNER_CHAT_IDS) > 1:
+        log.info("Получателей %d: %s", len(OWNER_CHAT_IDS), ", ".join(OWNER_CHAT_IDS))
+    broken = [c for c in OWNER_CHAT_IDS if not re.fullmatch(r"-?\d{5,20}", c)]
+    if broken:
+        log.warning(
+            "OWNER_CHAT_ID содержит не ID: %s. Нужен только цифровой ID (узнать: @userinfobot), без @ и букв.",
+            ", ".join(broken),
+        )
+        OWNER_CHAT_IDS[:] = [c for c in OWNER_CHAT_IDS if c not in broken]
 
     async with aiohttp.ClientSession() as session:
-        if args.once:
+        if args.once or resend_mode:
             await run_once(session, store)
             return
         tasks = [asyncio.create_task(poll_loop(session, store, key)) for key in enabled_sources()]
