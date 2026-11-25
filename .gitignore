@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Локальные сессии Telegram (Telethon)
+*.session
+*.session-journal
+
+# Логи
+*.log
+
+# Системный мусор
+.DS_Store
+Thumbs.db
