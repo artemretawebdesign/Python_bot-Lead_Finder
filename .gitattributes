@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Windows-скрипты всегда с CRLF, иначе cmd.exe ломает их при запуске
+*.bat text eol=crlf
+*.cmd text eol=crlf
