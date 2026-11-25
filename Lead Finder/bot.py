@@ -1165,7 +1165,8 @@ def _friendly_tg_error(exc_or_status) -> str:
             return "Telegram просит подождать (слишком часто)"
         return f"Telegram ответил кодом {exc_or_status}"
     if "name or service not known" in low or "nodename" in low or "недоступно" in low:
-        return "DNS не находит api.telegram.org — включи VPN или укажи TG_PROXY"
+        return ("DNS не находит api.telegram.org — смени DNS на 1.1.1.1/8.8.8.8 "
+                "или включи VPN")
     if "timed out" in low or "timeout" in low:
         return "таймаут соединения с Telegram — включи VPN или укажи TG_PROXY"
     if "certificate" in low or "ssl" in low:
@@ -1189,6 +1190,9 @@ def _warn_tg_blocked(reason: str) -> None:
         log.error("Проверка одной командой: python bot.py --check-tg")
     else:
         log.error("Что делать (обычно помогает первое):")
+        if "DNS" in reason:
+            log.error("  0) похоже на проблему DNS. Смени DNS-сервер на 1.1.1.1 и 8.8.8.8")
+            log.error("     (Windows: Параметры → Сеть → DNS-сервер → вручную) и перезапусти бота;")
         log.error("  1) включи VPN и перезапусти бота;")
         log.error("  2) если VPN уже включён — пропиши его прокси в .env:")
         log.error("       TG_PROXY=socks5://127.0.0.1:1080")
