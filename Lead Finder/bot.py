@@ -1329,25 +1329,31 @@ def smart_trim(text: str, max_len: int) -> str:
     return cut.rstrip(" ,;:-—.") + "..."
 
 
-def fit_verdict(percent: int) -> str:
+def fit_parts(percent: int) -> Tuple[int, str]:
     """
-    Живая оценка вместо канцелярского «насколько это конкретно подходит».
-    Никакой фиксированной шкалы — просто свободная реакция + процент.
+    Просто «насколько это мне подходит» + процент. Без заголовков,
+    двоеточий и лишних слов — только оценка и цифра.
     """
-    p = int(percent)
+    p = max(1, min(99, int(percent)))
     if p >= 92:
-        verdict = "огонь, бери"
+        verdict = "отлично подходит"
     elif p >= 85:
-        verdict = "подходит хорошо"
+        verdict = "хорошо подходит"
     elif p >= 75:
-        verdict = "в целом подходит"
+        verdict = "подходит"
     elif p >= 65:
-        verdict = "так себе, есть вопросы"
+        verdict = "подходит частично"
     elif p >= 50:
-        verdict = "не совсем то"
+        verdict = "слабо подходит"
     else:
-        verdict = "слабо, скорее мимо"
-    return f"{verdict} · {p}%"
+        verdict = "почти не подходит"
+    return p, verdict
+
+
+def fit_verdict(percent: int) -> str:
+    """Готовая строка вида «96% отлично подходит»."""
+    p, verdict = fit_parts(percent)
+    return f"{p}% {verdict}"
 
 
 def describe_fit(percent: int) -> str:
@@ -1375,7 +1381,7 @@ def _concrete_reasons(lead: LeadItem) -> str:
 
 def format_telegram_html(lead: LeadItem) -> str:
     badges_str = " · ".join(lead.badges) if lead.badges else "🌐 НУЖЕН САЙТ"
-    fit_str = describe_fit(lead.fit_percent)
+    fit_percent, fit_text = fit_parts(lead.fit_percent)
     reasons = _concrete_reasons(lead)
 
     header_lines = []
@@ -1390,7 +1396,8 @@ def format_telegram_html(lead: LeadItem) -> str:
         header_lines.append(f"📅 <b>Опубликовано:</b> {html.escape(age_str)}")
     header_lines = header_lines + [
         f"<b>{html.escape(badges_str)}</b>",
-        f"🎯 <b>Подходит:</b> {html.escape(fit_str)} — {html.escape(reasons)}",
+        f"🎯 <b>{fit_percent}%</b> {html.escape(fit_text)}"
+        + (f" · {html.escape(reasons)}" if reasons else ""),
         f"📡 <b>Источник:</b> {html.escape(lead.source)}",
     ]
     if lead.site_status:
@@ -1425,7 +1432,8 @@ TELEGRAM_WARNED: Set[str] = set()
 def _console_lead(lead: LeadItem) -> None:
     print("\n" + "=" * 74)
     print(f"[Lead Finder] {' · '.join(lead.badges)}")
-    print(f"Подходит            : {fit_verdict(lead.fit_percent)} — {_concrete_reasons(lead)}")
+    _fp, _ft = fit_parts(lead.fit_percent)
+    print(f"Оценка              : {_fp}% {_ft} — {_concrete_reasons(lead)}")
     print(f"Источник           : {lead.source}")
     if lead.site_status:
         print(f"Проверка сайта     : {lead.site_status}")
@@ -2647,23 +2655,26 @@ def run_offline_selftest() -> int:
     if a == c:
         fails += 1
 
-    print("\n--- Простая формулировка оценки ---")
+    print("\n--- Оценка без лишних слов ---")
     sample_card = format_telegram_html(LeadItem(
         uid="x", source="test", title="", body="Нужен лендинг для Web3 проекта",
         url="https://example.com", contact="@user", badges=["🌐 НУЖЕН САЙТ"], fit_percent=90,
     ))
-    bad_phrase = "насколько это" in sample_card.lower()
-    print(f"[{'OK  ' if not bad_phrase else 'FAIL'}] в карточке нет «насколько это подходит»")
-    if bad_phrase:
+    low_card = sample_card.lower()
+    forbidden = ("насколько это", "подходит:", "огонь", "бери", "конкретно")
+    for bad in forbidden:
+        ok = bad not in low_card
+        print(f"[{'OK  ' if ok else 'FAIL'}] в карточке нет «{bad}»")
+        if not ok:
+            fails += 1
+    total_ok = "90%" in sample_card and "подходит" in low_card
+    print(f"[{'OK  ' if total_ok else 'FAIL'}] есть процент и оценка «подходит»")
+    if not total_ok:
         fails += 1
-    verdict_ok = "подходит:" in sample_card.lower() and "%" in sample_card
-    print(f"[{'OK  ' if verdict_ok else 'FAIL'}] есть свободная оценка + процент")
-    if not verdict_ok:
-        fails += 1
-    for p, must in ((95, "огонь"), (88, "хорошо"), (58, "не совсем"), (30, "слабо")):
+    for p, must in ((95, "отлично"), (88, "хорошо"), (78, "подходит"), (58, "слабо"), (30, "почти не")):
         got = fit_verdict(p)
-        ok = must in got.lower()
-        print(f"[{'OK  ' if ok else 'FAIL'}] {p}% -> {got}")
+        ok = must in got.lower() and got.startswith(str(p))
+        print(f"[{'OK  ' if ok else 'FAIL'}] {got}")
         if not ok:
             fails += 1
 
