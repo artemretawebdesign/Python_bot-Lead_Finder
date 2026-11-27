@@ -156,6 +156,10 @@ NO_WEBSITE_POLL_SECONDS = int(os.getenv("NO_WEBSITE_POLL_SECONDS", "600"))
 ENABLE_WEB3_BOARDS = os.getenv("ENABLE_WEB3_BOARDS", "true").lower() == "true"
 WEB3_BOARDS_POLL_SECONDS = int(os.getenv("WEB3_BOARDS_POLL_SECONDS", "240"))
 
+# Hacker News «SEEKING FREELANCER» — свежие англоязычные заказы, часто с бюджетом
+ENABLE_HN = os.getenv("ENABLE_HN", "true").lower() == "true"
+HN_POLL_SECONDS = int(os.getenv("HN_POLL_SECONDS", "900"))
+
 # Оффер/условия работы: без жёстких чисел и без созвонов.
 # Ретраи отправки в Telegram (VPN/прокси часто «икает»)
 TG_SEND_RETRIES = int(os.getenv("TG_SEND_RETRIES", "4"))
@@ -754,6 +758,19 @@ PLACEHOLDER_HOSTS = (
     "google.com", "bit.ly", "goo.gl", "linkr.bio", "shopier.com", "boosty.to",
 )
 
+# Биржи вакансий и маркетплейсы: домен такой площадки НЕ является сайтом клиента.
+# Раньше LaborX-вакансия получала «сайт не работает (laborx.com)» — площадку
+# аудировали как сайт заказчика.
+BOARD_HOSTS = (
+    "laborx.com", "superteam.fun", "earn.superteam.fun", "upwork.com", "freelancer.com",
+    "fiverr.com", "fl.ru", "kwork.ru", "kwork.com", "habr.com", "career.habr.com",
+    "linkedin.com", "indeed.com", "glassdoor.com", "hh.ru", "remoteok.com",
+    "remoteok.io", "weworkremotely.com", "toptal.com", "peopleperhour.com",
+    "freelancehunt.com", "web3.career", "cryptojobslist.com", "wellfound.com",
+    "angel.co", "dribbble.com/jobs", "behance.net/joblist", "gun.io",
+    "workana.com", "twine.net", "contra.com", "buymeacoffee.com", "patreon.com",
+)
+
 # Для обратной совместимости (используется в других местах)
 PLACEHOLDER_DOMAINS = PLACEHOLDER_HOSTS
 
@@ -893,6 +910,8 @@ def extract_site_urls(text: str, limit: int = 4) -> List[str]:
             continue
         if any(host == h or host.endswith("." + h) for h in PLACEHOLDER_HOSTS):
             continue
+        if any(host == h or host.endswith("." + h) for h in BOARD_HOSTS):
+            continue
         if any(host.endswith(t) for t in NOT_A_SITE_TLDS):
             continue
         if re.search(r"\.(?:png|jpe?g|gif|webp|svg|pdf|zip|rar|mp4|mp3)$", host):
@@ -982,12 +1001,19 @@ def _weak_reasons(soup: BeautifulSoup, html_text: str, visible: str, title: str,
     return reasons
 
 
+def _is_board_url(url: str) -> bool:
+    host = _canon_host(url)
+    return any(host == h or host.endswith("." + h) for h in BOARD_HOSTS)
+
+
 async def audit_site(session: aiohttp.ClientSession, urls, max_check: int = 3) -> SiteCheck:
     """Главная проверка: есть ли реальный рабочий сайт у проекта."""
     if isinstance(urls, str):
         urls = [urls]
     candidates = [normalize_url(u) for u in (urls or []) if u and str(u).strip()]
     candidates = [u for u in dict.fromkeys(candidates) if u]
+    # Домен биржи/площадки — это не сайт клиента, не аудируем его вовсе
+    candidates = [u for u in candidates if not _is_board_url(u)]
     real = [u for u in candidates if not is_placeholder_url(u)]
 
     if not candidates:
@@ -1117,8 +1143,29 @@ def _extract_handles(socials: List[str]) -> List[str]:
     return [h for h in dict.fromkeys(handles) if h.lower() not in skip]
 
 
-def build_candidate_slugs(name: str, symbol: str, handles: List[str]) -> List[str]:
+SOCIAL_HOSTS_FOR_SLUGS = ("x.com", "twitter.com", "t.me", "telegram.me", "discord.gg",
+                          "discord.com", "instagram.com", "youtube.com", "bsky.app")
+
+
+def social_identifiers(socials: List[str]) -> List[str]:
+    """@handles из соцсетей — часто совпадают с доменом проекта (x.com/qHooks_ -> qhooks.xyz)."""
+    out: List[str] = []
+    for link in socials or []:
+        if not any(h in link.lower() for h in SOCIAL_HOSTS_FOR_SLUGS):
+            continue
+        m = re.search(r"(?:x\.com|twitter\.com|t\.me|telegram\.me|discord\.gg|discord\.com/invite|"
+                      r"instagram\.com|youtube\.com/@|bsky\.app/profile)/([A-Za-z0-9_.\-]{3,40})", link)
+        if m:
+            out.append(m.group(1))
+    return list(dict.fromkeys(out))
+
+
+def build_candidate_slugs(name: str, symbol: str, handles: List[str], socials: Optional[List[str]] = None) -> List[str]:
     slugs = set()
+    for ident in social_identifiers(socials or []):
+        cleaned = _clean_slug(_HANDLE_SUFFIX_RE.sub("", ident.lower()))
+        if len(cleaned) >= 3:
+            slugs.add(cleaned)
     nm = re.sub(r"\(\s*\$[A-Za-z0-9]+\s*\)", "", name or "").strip()
     nm_clean = _clean_slug(nm)
     if len(nm_clean) >= 3:
@@ -1262,6 +1309,12 @@ async def _probe_domains(
             return None
         if any(p in body for p in PARKED_MARKERS):
             return None
+        # Очень короткая страница (заглушка хостинга/пустой index) — не сайт
+        if len(body) < 500:
+            return None
+        # Совсем никаких следов проекта — не считаем сайтом
+        if len(body) < 2000 and not (sym_l and sym_l in body):
+            return None
         if ca_sub and ca_sub in body:
             return f"https://{dom}"
         if any(h and h in body for h in handle_ls):
@@ -1299,13 +1352,87 @@ async def discover_hidden_website(
         check = await audit_site(session, bio_urls[:3])
         if not check.needs_site:
             return SiteCheck(False, "ok", f"у проекта уже есть сайт (из био соцсетей): {check.url}", check.url)
+    # Даже если в био пусто, попробуем домен по нику из соцсетей
+    slug_domains = build_candidate_slugs(name, symbol, handles, socials)
+    if slug_domains:
+        quick = await _probe_domains(session, slug_domains, ca, symbol, handles)
+        if quick:
+            return SiteCheck(False, "ok", f"у проекта уже есть сайт (по нику из соцсетей): {quick}", quick)
 
-    slugs = build_candidate_slugs(name, symbol, handles)
+    slugs = build_candidate_slugs(name, symbol, handles, socials)
     found = await _probe_domains(session, slugs, ca, symbol, handles)
     if found:
         return SiteCheck(False, "ok", f"у проекта уже есть сайт (найден по соцсетям/контракту): {found}", found)
 
     return SiteCheck(True, "none", "сайт нигде не найден: ни в профиле, ни в био соцсетей")
+
+
+# =====================================================================
+# ПОТОК 5: HACKER NEWS — «SEEKING FREELANCER» (свежие заказы каждую неделю)
+# ---------------------------------------------------------------------
+# Ask HN: Who wants to be hired / SEEKING FREELANCER / SEEKING WORK.
+# Нас интересуют только комментарии SEEKING FREELANCER: «Need a landing page».
+# =====================================================================
+
+HN_API = "https://hn.algolia.com/api/v1/search?query=%22SEEKING%20FREELANCER%22&tags=comment&hitsPerPage=100"
+
+
+async def fetch_hackernews_freelancer(
+    session: aiohttp.ClientSession, store: Optional["SeenStore"] = None
+) -> Tuple[int, List[LeadItem]]:
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
+    leads: List[LeadItem] = []
+    scanned = 0
+    cutoff = datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)
+    try:
+        async with session.get(HN_API, headers=headers, timeout=aiohttp.ClientTimeout(total=25)) as r:
+            if r.status != 200:
+                return 0, []
+            hits = (await r.json()).get("hits") or []
+    except Exception:
+        return 0, []
+
+    for hit in hits:
+        scanned += 1
+        text = BeautifulSoup(str(hit.get("comment_text") or ""), "html.parser").get_text(" ", strip=True)
+        if not text or "seeking freelancer" not in text.lower():
+            continue
+        author = str(hit.get("author") or "")
+        if not author or author in ("pg", "dang"):
+            continue
+        published = None
+        if hit.get("created_at"):
+            try:
+                published = datetime.fromisoformat(str(hit["created_at"]).replace("Z", "+00:00"))
+            except ValueError:
+                published = None
+        if published and published < cutoff:
+            continue
+
+        # Первая строка — заголовок объявления: "SEEKING FREELANCER | remote | web design"
+        head = text.split("|")[0].strip()
+        is_match, fit, badges = evaluate_website_lead(
+            text, title=head, is_english_source=True, min_score=MIN_BUY_INTENT_SCORE
+        )
+        if not is_match:
+            continue
+        lead = LeadItem(
+            uid=f"hn:{hit.get('objectID')}",
+            source="Hacker News (SEEKING FREELANCER)",
+            title=head[:120],
+            body=text[:900],
+            url=f"https://news.ycombinator.com/item?id={hit.get('objectID')}",
+            contact=f"u/{author} — https://news.ycombinator.com/user?id={author}",
+            badges=badges,
+            fit_percent=fit,
+            published=published,
+            fingerprint=lead_fingerprint(text),
+        )
+        lead.site_urls = extract_site_urls(text)
+        leads.append(lead)
+
+    leads = await attach_site_status(session, store, leads)
+    return scanned, leads
 
 
 # =====================================================================
@@ -1339,7 +1466,7 @@ class SeenStore:
 
     # Версия логики: при её смене память прошлых находок сбрасывается один раз,
     # чтобы после обновления фильтра пришли заявки, которые раньше отсекались.
-    LOGIC_VERSION = "4"
+    LOGIC_VERSION = "5"
 
     def __init__(self, db_path: Path):
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -1930,6 +2057,15 @@ REDDIT_KEYWORD_QUERIES = [
     ("ecommerce", "website"), ("Shopify", "website"), ("marketing", "landing"),
     ("SaaS", "website"), ("indiehackers", "website"), ("SideProject", "landing"),
     ("NFT", "website"), ("memecoin", "website"), ("token", "website"),
+    # расширение: чаще всего заказы формулируют так
+    ("forhire", "[hiring]"), ("forhire", "designer"), ("forhire", "wordpress"),
+    ("forhire", "shopify"), ("forhire", "ui"), ("forhire", "figma"),
+    ("DesignJobs", "designer"), ("DesignJobs", "webflow"), ("DesignJobs", "ui"),
+    ("web_design", "hire"), ("webdev", "hire"), ("webdev", "website"),
+    ("Wordpress", "hire"), ("Shopify", "developer"), ("smallbusiness", "web"),
+    ("Entrepreneur", "web designer"), ("SaaS", "designer"), ("startups", "designer"),
+    ("solana", "landing"), ("SolanaDev", "website"), ("Web3", "landing"),
+    ("CryptoCurrency", "landing"), ("defi", "landing"), ("NFT", "landing"),
 ]
 
 # В этих сабреддитах пост уже по определению «ищу исполнителя»
@@ -1938,6 +2074,53 @@ REDDIT_JOB_SUBS = {
     "hireadesigner", "hiring", "designjobs", "webdesignjobs",
 }
 
+# Посты-треп: техподдержка, вопросы «как сделать», новости, мемы, продажа услуг.
+# Раньше такой треп проходил в общий поток (r/selfhosted «Moving Open WebUI»,
+# «DexScreener reeeee», «Help finding a website») и засорял выдачу.
+REDDIT_JUNK_TITLE = re.compile(
+    r"^(?:help|how\s+(?:do|to|can)|why\s+|what\s+|which\s+|any(?:one)?\s+|question|discussion|"
+    r"news|announc\w*|meme|shitpost|rant|weekly|daily|megathread|showcase|"
+    r"\[?(?:discussion|question|news|help|support)\]?)"
+    r"|reeeee|\bhelp\s+(?:me|finding|with|needed)\b|\bhow\s+do\s+i\b|\bwhy\s+(?:is|does|do)\b|"
+    r"\bnot\s+working\b|\b(?:error|issue|bug|crash)\b|\bcan'?t\s+(?:connect|login|install)\b|"
+    r"\bfeature\s+request\b|\bvs\.?\b|\breview\b|\btutorial\b|\bguide\b|"
+    # продаёт свои услуги, а не ищет исполнителя; набор в «ростер» без проекта
+    r"\[?for\s*hire\]?|\broster\b|\bmy\s+services\b|\bhire\s+me\b",
+    re.I,
+)
+
+# Комиссия/процент от продаж — это не заказ на сайт, а вербовка продавцов.
+REDDIT_COMMISSION_ONLY = re.compile(
+    r"\bcommission\s+only\b|\bcommission[- ]based\b|\b\d{2}\s?%\s*commission\b|"
+    r"\bsales\s+partner|\brevenue\s+share\b|\baffiliate\s+program|\bmlm\b|"
+    r"\bбез\s+оклада\b|\bтолько\s+процент\b",
+    re.I,
+)
+
+
+def reddit_post_is_wanted(title: str, selftext: str, subreddit: str) -> bool:
+    """Пускаем пост дальше, только если это похоже на ЗАКАЗ, а не на треп.
+
+    • в job-сабах (r/forhire и т.п.) достаточно, чтобы не было мусорного заголовка;
+    • в обычных сабах нанимают в ЗАГОЛОВКЕ — ищем призыв там, а не в теле
+      (иначе проходили «Moving Open WebUI + Ollama, need help» и «DexScreener reeeee»).
+    """
+    title = title or ""
+    if REDDIT_JUNK_TITLE.search(title):
+        return False
+    if REDDIT_COMMISSION_ONLY.search(f"{title} {selftext[:400]}"):
+        return False
+    if (subreddit or "").lower() in REDDIT_JOB_SUBS:
+        return True
+    return bool(re.search(
+        r"\[hiring\]|\bhiring\b|looking\s+to\s+hire|looking\s+for\s+(?:a|an|someone)|"
+        r"need\s+(?:a|an|someone)\b|need\s+\w+\s+(?:designer|developer|website|landing)|"
+        r"hire\s+(?:a|someone|us)|who\s+can\s+(?:build|design)|"
+        r"anyone\s+(?:who|that)\s+can|recommend\s+(?:a|an|someone)|"
+        r"нужен\s+|ищу\s+|ищем\s+|кто\s+(?:может|сделает)",
+        title,
+        re.I,
+    ))
 
 async def fetch_reddit_arcticshift(
     session: aiohttp.ClientSession, store: Optional["SeenStore"] = None
@@ -2005,20 +2188,12 @@ async def fetch_reddit_arcticshift(
                 continue
 
             full_title = f"[{flair}] {title}".strip() if flair else title
-            combined_post = f"{full_title}\n{selftext}".lower()
 
             # ВНЕ тематических job-сабов пускаем только посты с явным спросом
             # (иначе 50 сабреддитов дают гору мусора). Внутри job-сабов — решает фильтр.
-            in_job_sub = subreddit.lower() in REDDIT_JOB_SUBS
-            if not in_job_sub:
-                if not re.search(
-                    r"\[hiring\]|looking\s+to\s+hire|looking\s+for\s+(?:a|an|someone)|"
-                    r"need\s+(?:a|an|someone|help)|hire\s+(?:a|someone|us)|who\s+can\s+(?:build|design)|"
-                    r"anyone\s+(?:who|that)\s+can|recommend\s+(?:a|an|someone)|"
-                    r"нужен\s+|ищу\s+|ищем\s+|кто\s+(?:может|сделает)",
-                    combined_post,
-                ):
-                    continue
+            # Треп, техподдержка, вопросы и вербовка «за процент» — не лиды
+            if not reddit_post_is_wanted(title, selftext, subreddit):
+                continue
 
             is_match, fit, badges = evaluate_website_lead(
                 selftext, title=full_title, is_english_source=True,
@@ -2064,8 +2239,11 @@ async def fetch_crypto_projects_without_website(
     candidates: Dict[str, dict] = {}
     scanned_total = 0
 
+    # Соцсети/сайты у токена есть только в token-profiles. «latest» — узкое горлышко,
+    # поэтому берём ещё и обновлённые профили: свежих проектов становится больше.
     dex_urls = [
         "https://api.dexscreener.com/token-profiles/latest/v1",
+        "https://api.dexscreener.com/token-profiles/recently-updated/v1",
         "https://api.dexscreener.com/token-boosts/latest/v1",
         "https://api.dexscreener.com/token-boosts/top/v1",
     ]
@@ -2191,6 +2369,14 @@ async def fetch_crypto_projects_without_website(
                 protos = await lr.json()
                 standalone = [p for p in protos if p.get("listedAt") and not p.get("parentProtocol")]
                 newest_dl = sorted(standalone, key=lambda x: x["listedAt"], reverse=True)[:150]
+                # Мало новых протоколов? Доберём давно известные, но недавно
+                # обновлявшиеся — им сайт тоже бывает нужен, а поток не пустеет.
+                if len(newest_dl) < 60:
+                    recent = sorted(
+                        [p for p in standalone if p.get("listedAt") not in [x.get("listedAt") for x in newest_dl]],
+                        key=lambda x: str(x.get("mcap") or 0), reverse=True,
+                    )
+                    newest_dl += recent[:70]
                 scanned_total += len(newest_dl)
                 for p in newest_dl:
                     tw = str(p.get("twitter") or "").strip().lstrip("@")
@@ -2204,7 +2390,8 @@ async def fetch_crypto_projects_without_website(
                         "source": f"DefiLlama ({cat})",
                         "name": str(p.get("name") or ""),
                         "website": str(p.get("url") or "").strip(),
-                        "website_list": [str(p.get("url") or "").strip()] if p.get("url") else [],
+                        "website_list": [u for u in [str(p.get("url") or "").strip(),
+                                                     str(p.get(" website") or "").strip()] if u],
                         "socials": [f"https://x.com/{tw}"],
                         "url": f"https://defillama.com/protocol/{slug}",
                         "ca": "",
@@ -2220,21 +2407,31 @@ async def fetch_crypto_projects_without_website(
     async def verify_candidate(cand: dict) -> Optional[LeadItem]:
         nonlocal total
         total += 1
-        urls = [cand.get("website")] if cand.get("website") else []
+        # ВАЖНО: берём ВСЕ известные сайты (DexScreener отдаёт список, а не один).
+        # Раньше проверялся только website[0], а у DefiLlama поле url вообще пустое —
+        # из-за этого проекты С сайтом приходили как «сайта нет».
+        urls = [u for u in (cand.get("website_list") or []) if u]
+        if not urls and cand.get("website"):
+            urls = [cand["website"]]
+        if not urls and cand.get("website_hint"):
+            urls = [cand["website_hint"]]
         async with sem:
             try:
-                check = await check_lead_site(session, store, [u for u in urls if u])
+                check = await check_lead_site(session, store, urls)
             except Exception:
                 check = SiteCheck(True, "unknown", "проверить сайт не удалось")
 
-            # Если сайт будто есть — проверим, не спрятан ли он где-то ещё
-            # (важно для honest-статуса), но карточку отдаём только если сайта нет.
+            # Сайт не указан или «прокладка» → ищем в био X/TG и по домену
             if check.status in ("none", "placeholder", "broken"):
                 hidden = await discover_hidden_website(session, cand)
                 if not hidden.needs_site:
                     return None
                 check = hidden if hidden.status == "none" else check
             if not check.needs_site:
+                return None
+
+            # Совсем без признаков жизни (нет TVL, нет соцсетей, нет имени) — не лид
+            if not cand.get("socials") and not cand.get("website_list"):
                 return None
 
             lead = LeadItem(
@@ -2562,6 +2759,7 @@ SOURCE_NAMES = {
     "crypto": "Крипто-проекты (DEX/Gecko/Llama)",
     "tg": "Фриланс-ТГ",
     "boards": "Крипто-биржи (LaborX + Superteam)",
+    "hn": "Hacker News (SEEKING FREELANCER)",
 }
 
 
@@ -2639,6 +2837,8 @@ async def run_source(session, store, key: str) -> Tuple[int, List[LeadItem]]:
         return await fetch_public_tg_channels(session, store)
     if key == "boards":
         return await fetch_web3_freelance_boards(session, store)
+    if key == "hn":
+        return await fetch_hackernews_freelancer(session, store)
     return 0, []
 
 
@@ -2652,6 +2852,8 @@ def enabled_sources() -> List[str]:
         out.append("tg")
     if ENABLE_WEB3_BOARDS:
         out.append("boards")
+    if ENABLE_HN:
+        out.append("hn")
     return out
 
 
@@ -2661,6 +2863,7 @@ async def poll_loop(session: aiohttp.ClientSession, store: SeenStore, key: str) 
         "crypto": NO_WEBSITE_POLL_SECONDS,
         "tg": TG_WEB_POLL_SECONDS,
         "boards": WEB3_BOARDS_POLL_SECONDS,
+        "hn": HN_POLL_SECONDS,
     }
     while True:
         t0 = time.perf_counter()
@@ -2792,6 +2995,9 @@ def run_offline_selftest() -> int:
         ("website: www.mycoffee.ru/menu", ["https://mycoffee.ru/menu"]),
         ("прикрепил файл logo.png", []),
         ("Пишите на john@gmail.com или в тг @john", []),
+        # домен биржи/площадки — это не сайт заказчика (было «сайт не работает: laborx.com»)
+        ("Бюджет 500 USDT, отклик на https://laborx.com/jobs/abc-123", []),
+        ("Apply: https://www.upwork.com/jobs/~01abc, оплата в USDT", []),
     ]
     for text, expected in url_cases:
         got = extract_site_urls(text)
@@ -2889,6 +3095,28 @@ def run_offline_selftest() -> int:
         if got != expected:
             fails += 1
         print(f"[{mark}] {u} -> placeholder={got}")
+
+    print("\n--- Reddit: только заказы, без трепа ---")
+    reddit_cases = [
+        ("[HIRING] Need a landing page for my DeFi project, budget 1500 USDT", "forhire", True),
+        ("[Hiring] Framer designer for startup landing page", "framer", True),
+        ("Looking for a web designer to build our SaaS site", "startups", True),
+        ("Need a landing page for my crypto token presale, dm me", "CryptoMoonShots", True),
+        ("Moving Open WebUI + Ollama to a new server, need help with docker", "selfhosted", False),
+        ("DexScreener reeeee", "CryptoMoonShots", False),
+        ("Help finding a website builder", "web_design", False),
+        ("How do I make my Webflow site faster?", "Webflow", False),
+        ("Anyone else's Shopify checkout broken?", "Shopify", False),
+        ("Weekly showcase thread", "web_design", False),
+        ("[HIRING] UK Sales Partners – 50% Commission, remote", "forhire", False),
+        ("[HIRING / ROSTER] Looking for designer for our roster", "DesignJobs", False),
+        ("[FOR HIRE] I build Framer sites for $500", "forhire", False),
+    ]
+    for rtitle, rsub, expected in reddit_cases:
+        got = reddit_post_is_wanted(rtitle, "", rsub)
+        if got != expected:
+            fails += 1
+        print(f"[{'OK  ' if got == expected else 'FAIL'}] {'PASS' if got else 'skip'} r/{rsub}: {rtitle[:64]}")
 
     print("\n" + ("ВСЕ ТЕСТЫ ПРОЙДЕНЫ ✅" if fails == 0 else f"ПРОВАЛОВ: {fails} ❌"))
     return 1 if fails else 0
