@@ -186,6 +186,40 @@ WORK_STYLE = os.getenv(
 # =====================================================================
 
 # --- ЖЁСТКИЙ СТОП: человек ПРОДАЁТ свои услуги, а не ищет исполнителя ---
+# Проверяется на ВСЕХ лидах. Раньше половина «я копирайтер, ищу партнёрство»
+# и «ищу кому продать» проходила, потому что слов «for hire» не было.
+SELLER_SELF_PROMO_PATTERNS = [
+    # «я копирайтер», «я веб-дизайнер», «I'm a copywriter»
+    r"\bi'?m\s+a\s+(?:junior\s+|senior\s+|young\s+|freelance\s+)?(?:copywriter|designer|developer|writer|marketer|strategist|specialist|freelancer|student)",
+    r"\bi\s+am\s+a\s+(?:junior\s+|senior\s+|freelance\s+)?(?:copywriter|designer|developer|writer|marketer|specialist|freelancer|student)",
+    r"\bя\s*[-—]?\s*(?:веб[\s-]?дизайнер|дизайнер|разработчик|копирайтер|верстальщик|маркетолог|специалист|фрилансер)",
+    # «ищу партнёрство / коллаборацию / клиентов»
+    r"looking\s+(?:to\s+)?(?:partner|collaborate|collaboration|co-?found)",
+    r"\bpartner\s+and\s+collaborate\b|\bwant\s+to\s+build\s+something\b",
+    r"\bищу\s+(?:партнёр|партнер|клиентов|заказчиков|сотрудничеств|коллаборац)",
+    r"\bпредлага\w*\s+(?:свои\s+)?услуг|\bоказыва\w*\s+услуг",
+    r"\bmy\s+(?:services|skills|expertise)\b|\bмои\s+услуг",
+    # «заберу на себя» / «возьму на себя» продажи, лиды, маркетинг
+    r"\btake\s+care\s+of\s+(?:customer|sales|leads|marketing)",
+    r"\bкому\s+продать\b|\bищет?\s+кому\s+продать\b|\bнайти\s+кому\s+продать\b",
+    # «я студент/новичок, ищу опыт» — не заказчик
+    r"\bi'?m\s+(?:a\s+)?(?:student|beginner|aspiring)\b",
+    r"\bя\s+(?:студент|новичок|начинающий)\b",
+    # «опыт/портфолио взамен»
+    r"\bfor\s+(?:my\s+)?portfolio\b|\bдля\s+(?:своего\s+)?портфолио\b|\bза\s+отзыв\b",
+]
+
+# Признаки того, что человек НЕ платит (нужен бесплатный труд)
+FREE_WORK_PATTERNS = [
+    r"\bpro\s*bono\b|\bunpaid\b|\bnot\s+(?:in\s+a\s+position\s+to\s+pay|able\s+to\s+pay|paying)\b",
+    r"\bno\s+(?:budget|payment|pay)\b|\bwithout\s+payment\b|\bfor\s+free\b|\bfree\s+of\s+charge\b",
+    r"\bnot\s+expecting\s+anyone\s+to\s+work\s+for\s+free\b",
+    r"\bбесплатно\b|\bбез\s+оплаты\b|\bза\s+(?:спасибо|отзыв)\b|\bне\s+могу\s+(?:за)?платить\b",
+    r"\bвзамен\s+(?:на\s+)?(?:опыт|отзыв|портфолио)\b",
+    r"\bищу\s+(?:бесплатно|безвозмездно)\b|\bволонт[её]р\w*",
+    r"\bequity\s+only\b|\bтолько\s+за\s+долю\b|\bза\s+процент\s+от\s+прибыли\b",
+]
+
 SELLER_STOP_PATTERNS = [
     r"\[for\s*hire\]|\{for\s*hire\}|\(for\s*hire\)|#forhire\b",
     r"\[offer\]|\(offer\)|\bfor\s+hire\b",
@@ -598,6 +632,12 @@ def evaluate_website_lead(
     # ===== ЖЁСТКИЕ СТОПЫ (только явный не-заказ) =====
     if any(re.search(pat, lower_with_urls) for pat in SELLER_STOP_PATTERNS):
         return False, -100, []
+    # «я копирайтер, ищу партнёрство» / «ищу кому продать» — это продавец услуг
+    if any(re.search(pat, lower_with_urls) for pat in SELLER_SELF_PROMO_PATTERNS):
+        return False, -100, []
+    # бесплатный труд / pro bono / за отзыв — не наш заказчик
+    if any(re.search(pat, lower_with_urls) for pat in FREE_WORK_PATTERNS):
+        return False, -100, []
     if any(re.search(pat, lower_with_urls) for pat in TEAM_ONGOING_HR_STOP_PATTERNS):
         return False, -100, []
     # HR в штат / офис — режем, только если это правда вакансия, а не «нужен сайт»
@@ -737,7 +777,10 @@ PARKED_MARKERS = (
 )
 
 SITE_URL_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?([a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?"
+    # обычные домены + localhost/127.0.0.1 с любым портом
+    r"(?:https?://)?(?:www\.)?"
+    r"((?:localhost|127\.0\.0\.1|\d{1,3}(?:\.\d{1,3}){3})(?::\d{2,5})?"
+    r"|[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?"
     r"(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)*\.[a-z]{2,24})"
     r"(/[^\s<>\"'()\[\]]*)?",
     re.I,
@@ -801,10 +844,43 @@ def is_placeholder_url(url: str) -> bool:
     return any(host == h or host.endswith("." + h) for h in PLACEHOLDER_HOSTS)
 
 
+SITE_LABEL_RE = re.compile(
+    r"(?:сайт|сайти|website|site|web)\s*(?:компании|проекта)?\s*[:\-—]\s*(\S+)", re.I
+)
+
+
+def _canon_host(url: str) -> str:
+    """Хост без www — чтобы www.site.com и site.com не считались разными."""
+    host = _host_of(url)
+    return host[4:] if host.startswith("www.") else host
+
+
+def extract_labeled_site(text: str) -> str:
+    """
+    Ищет явную строку вида «Сайт: kcalb.app» / «Website: https://…».
+    Такая ссылка считается сайтом клиента, даже если ведёт на linktr.ee —
+    дальше её раскроем и проверим.
+    """
+    m = SITE_LABEL_RE.search(text or "")
+    if not m:
+        return ""
+    raw = m.group(1).strip().strip("<>\"'(),.;")
+    if not raw or ("." not in raw and not re.match(r"^[a-z0-9.\-]+:\d{2,5}", raw, re.I)):
+        return ""
+    labeled = normalize_url(raw)
+    # «Сайт: www.example.com» -> https://example.com (www убираем для предсказуемости)
+    return _strip_www(labeled)
+
+
+def _strip_www(url: str) -> str:
+    return re.sub(r"^(https?://)www\.", r"\1", url, flags=re.I)
+
+
 def extract_site_urls(text: str, limit: int = 4) -> List[str]:
     """Достаёт из текста поста домены, которые могут быть сайтом клиента."""
     found: List[str] = []
     text = text or ""
+    labeled = extract_labeled_site(text)
     for m in SITE_URL_RE.finditer(text):
         host = m.group(1).lower()
         if not host or "." not in host:
@@ -826,7 +902,20 @@ def extract_site_urls(text: str, limit: int = 4) -> List[str]:
             found.append(url)
         if len(found) >= limit:
             break
-    return found
+    if labeled:
+        canon = _canon_host(labeled)
+        found = [u for u in found if _canon_host(u) != canon]
+        found.insert(0, labeled)
+    # дедуп по хосту (www/без www, разные пути одного сайта)
+    uniq: List[str] = []
+    seen_hosts: Set[str] = set()
+    for u in found:
+        h = _canon_host(u)
+        if h and h in seen_hosts:
+            continue
+        seen_hosts.add(h)
+        uniq.append(u)
+    return uniq[:limit]
 
 
 async def _fetch_html(session: aiohttp.ClientSession, url: str) -> dict:
@@ -904,6 +993,14 @@ async def audit_site(session: aiohttp.ClientSession, urls, max_check: int = 3) -
     if not candidates:
         return SiteCheck(True, "none", "сайт не указан вообще — в профиле только соцсети/контракт")
     if not real:
+        # «Сайт: linktr.ee/xxx» — раскроем прокладку, вдруг под ней настоящий сайт
+        for ph in candidates[:2]:
+            real_url = await _expand_placeholder(session, ph)
+            if real_url:
+                check = await audit_site(session, [real_url], max_check=1)
+                if not check.needs_site:
+                    return check
+                break
         return SiteCheck(
             True, "placeholder",
             "вместо сайта только соцсети/заметки (" + ", ".join(_host_of(u) for u in candidates[:3]) + ")",
@@ -1037,6 +1134,48 @@ def build_candidate_slugs(name: str, symbol: str, handles: List[str]) -> List[st
     return [s for s in slugs if 3 <= len(s) <= 30][:3]
 
 
+async def _x_bio_site(session: aiohttp.ClientSession, handle: str) -> Optional[str]:
+    """
+    Достаёт ссылку из био профиля X (например linktr.ee/kcalbapp).
+    Если ссылка ведёт на «прокладку» (linktr.ee, beacons) — раскрываем её,
+    потому что там и лежит настоящий сайт проекта.
+    """
+    for url in (f"https://r.jina.ai/https://x.com/{handle}", f"https://nitter.poast.org/{handle}"):
+        try:
+            async with session.get(url, headers=FXTWITTER_HEADERS, timeout=aiohttp.ClientTimeout(total=12)) as r:
+                if r.status != 200:
+                    continue
+                body = await r.text(errors="ignore")
+        except Exception:
+            continue
+        found = extract_site_urls(body, limit=3)
+        if not found:
+            continue
+        for cand in found:
+            if is_placeholder_url(cand):
+                real = await _expand_placeholder(session, cand)
+                if real:
+                    return real
+                continue
+            return cand
+    return None
+
+
+async def _expand_placeholder(session: aiohttp.ClientSession, url: str) -> Optional[str]:
+    """Раскрывает linktr.ee/beacons и достаёт оттуда настоящий домен проекта."""
+    try:
+        async with session.get(url, headers=FXTWITTER_HEADERS, timeout=aiohttp.ClientTimeout(total=10)) as r:
+            if r.status != 200:
+                return None
+            body = await r.text(errors="ignore")
+    except Exception:
+        return None
+    for cand in extract_site_urls(body, limit=8):
+        if not is_placeholder_url(cand):
+            return cand
+    return None
+
+
 async def _fxtwitter_site(session: aiohttp.ClientSession, handle: str) -> Optional[str]:
     try:
         async with session.get(
@@ -1152,7 +1291,8 @@ async def discover_hidden_website(
 
     bios = await asyncio.gather(
         *([_fxtwitter_site(session, h) for h in handles]
-          + [_tme_site(session, h) for h in handles])
+          + [_tme_site(session, h) for h in handles]
+          + [_x_bio_site(session, h) for h in handles[:2]])
     )
     bio_urls = [b for b in bios if b and not is_placeholder_url(b)]
     if bio_urls:
@@ -1199,7 +1339,7 @@ class SeenStore:
 
     # Версия логики: при её смене память прошлых находок сбрасывается один раз,
     # чтобы после обновления фильтра пришли заявки, которые раньше отсекались.
-    LOGIC_VERSION = "3"
+    LOGIC_VERSION = "4"
 
     def __init__(self, db_path: Path):
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -1220,21 +1360,21 @@ class SeenStore:
         )
         self.conn.commit()
 
+        # ВАЖНО: обновление версии НЕ стирает память.
+        # Раньше при каждом апдейте фильтра память чистилась, и бот заново
+        # присылал всё, что уже присылал — именно из-за этого были дубли.
         cur = self.conn.execute("SELECT value FROM meta WHERE key = 'logic_version'")
         row = cur.fetchone()
         current = row[0] if row else ""
         if current != self.LOGIC_VERSION:
-            self.conn.execute("DELETE FROM seen")
-            self.conn.execute("DELETE FROM site_cache")
             self.conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('logic_version', ?)", (self.LOGIC_VERSION,)
             )
             self.conn.commit()
-            if current:
-                log.info(
-                    "Lead Finder: логика фильтра обновилась (v%s → v%s) — память прошлых находок сброшена, "
-                    "заявки пойдут заново.", current, self.LOGIC_VERSION,
-                )
+            log.info(
+                "Lead Finder: версия фильтра v%s. Память прошлых лидов сохранена — "
+                "повторов не будет (очистить: python bot.py --reset).", self.LOGIC_VERSION,
+            )
 
     def is_seen(self, uid: str) -> bool:
         cur = self.conn.execute("SELECT 1 FROM seen WHERE uid = ?", (uid,))
@@ -1706,12 +1846,12 @@ async def _check_telegram_body(resp, session: aiohttp.ClientSession) -> bool:
 # =====================================================================
 
 async def check_lead_site(
-    session: aiohttp.ClientSession, store: Optional["SeenStore"], urls: List[str]
+    session: aiohttp.ClientSession, store: Optional["SeenStore"], urls: List[str], refresh: bool = False
 ) -> SiteCheck:
     """Проверка «есть ли у лида сайт» с кэшем по домену."""
     urls = [u for u in (urls or []) if u]
     host = _host_of(urls[0]) if urls else ""
-    if store is not None and host:
+    if store is not None and host and not refresh:
         cached = store.get_site(host)
         if cached is not None:
             return cached
@@ -1741,11 +1881,18 @@ def apply_site_check(lead: LeadItem, check: SiteCheck) -> LeadItem:
     return lead
 
 
+# Финальная проверка «есть ли у клиента сайт» прямо перед отправкой.
+# Раньше проверка была только внутри источников, и часть лидов проходила
+# без неё — из-за этого приходили проекты, у которых сайт уже есть.
+FINAL_SITE_CHECK = os.getenv("FINAL_SITE_CHECK", "true").lower() == "true"
+
+
 async def attach_site_status(
     session: aiohttp.ClientSession,
     store: Optional["SeenStore"],
     leads: List[LeadItem],
     concurrency: int = 8,
+    force: bool = False,
 ) -> List[LeadItem]:
     """Параллельно проверяет сайты у всех собранных лидов."""
     if not leads:
@@ -1756,7 +1903,7 @@ async def attach_site_status(
         urls = list(lead.site_urls or []) or extract_site_urls(lead.body + "\n" + lead.contact)
         async with sem:
             try:
-                check = await check_lead_site(session, store, urls)
+                check = await check_lead_site(session, store, urls, refresh=force)
             except Exception:
                 check = SiteCheck(True, "unknown", "проверить сайт не удалось")
         return apply_site_check(lead, check)
@@ -2428,6 +2575,7 @@ async def dispatch_leads(
 ) -> None:
     new_count = 0
     dups = 0
+    skipped_site = 0
     # Сначала самые подходящие, свежие — вперёд
     matched_leads = sorted(
         matched_leads,
@@ -2440,6 +2588,15 @@ async def dispatch_leads(
             break
         if store.is_seen(lead.uid):
             continue
+        # ФИНАЛЬНАЯ проверка: у клиента уже есть нормальный сайт → не присылаем
+        if FINAL_SITE_CHECK:
+            urls = list(lead.site_urls or []) or extract_site_urls(lead.body + "\n" + lead.contact)
+            check = await check_lead_site(session, store, urls, refresh=True)
+            if not check.needs_site:
+                skipped_site += 1
+                store.mark_seen(lead.uid)
+                continue
+            lead = apply_site_check(lead, check)
         # Один и тот же заказ в разных каналах / перепост
         fp = lead.fingerprint or lead_fingerprint(f"{lead.title} {lead.body}")
         lead.fingerprint = fp
@@ -2465,6 +2622,8 @@ async def dispatch_leads(
     extra = f" (уже присылал ранее: {already})" if already > 0 else ""
     if dups:
         extra += f" (дублей отсечено: {dups})"
+    if skipped_site:
+        extra += f" (уже есть сайт: {skipped_site})"
     log.info(
         "%s: проверено %d → подошло %d → НОВЫХ отправлено %d%s (%.1f сек)",
         label, scanned, len(matched_leads), new_count, extra, elapsed,
@@ -2585,6 +2744,20 @@ FILTER_CASES: List[Tuple[str, bool]] = [
     # таргетолог / видео / копирайтер
     ("Нужен таргетолог для продвижения, сайт уже готов, работаем по договору", False),
     ("Нужен видеомонтажер, рекламные ролики для сайта компании", False),
+    # ===== НОВОЕ (по скринам): продавцы услуг и «бесплатно» =====
+    # «ищу кого-то за pro bono, я не могу платить» — не заказчик
+    ("Looking for someone who can help me build a personal portfolio website (on a very tight budget / pro bono). "
+     "I'm a young creative strategist. I explored Framer and a few AI website-building tools. I also want to be "
+     "upfront: I'm currently not in a position to pay for this. I'm not expecting anyone to work for free. "
+     "But if there's a student, beginner, aspiring web designer or developer", False),
+    # копирайтер продаёт свои услуги
+    ("[NOT SELF-PROMOTION] Junior Copywriter looking to partner and collaborate with founders who struggle to "
+     "Acquire Leads. I'm a junior copywriter looking to collaborate with early-stage founders. Compensation for my "
+     "work could be through partnerships or perhaps even join as a co-founder", False),
+    # «кому продать» — не заказ на сайт
+    ("Ищу менеджера, который поможет найти кому продать наши услуги, сайт есть", False),
+    ("Ищу партнёров и клиентов, делаю сайты под ключ", False),
+    ("Сделаю лендинг бесплатно за отзыв, ищу проекты", False),
     # реальный дизайн сайта по-прежнему проходит
     ("Нужен лендинг для SaaS, бюджет обсуждаем, без созвонов только текст", True),
     ("Need a modern landing page redesign for my SaaS website, pay in USDT", True),
@@ -2614,7 +2787,7 @@ def run_offline_selftest() -> int:
     print("\n--- Разбор ссылок на сайт ---")
     url_cases = [
         ("Контакты: t.me/nftproject", []),
-        ("Сайт: https://linktr.ee/someone", []),
+        ("Сайт: https://linktr.ee/someone", ["https://linktr.ee/someone"]),  # раскроем при проверке
         ("Наш сайт https://snailcat.fun и твиттер x.com/snailcat", ["https://snailcat.fun"]),
         ("website: www.mycoffee.ru/menu", ["https://mycoffee.ru/menu"]),
         ("прикрепил файл logo.png", []),
@@ -2643,6 +2816,21 @@ def run_offline_selftest() -> int:
         if old != expect_old:
             fails += 1
         print(f"[{mark}] {'отсечь' if old else 'оставить':8} | {why or '—':38} | {text[:52]}")
+
+    print("\n--- Память не стирается при обновлении версии ---")
+    import tempfile as _tf
+    _db = os.path.join(_tf.mkdtemp(), "mem.db")
+    st1 = SeenStore(_db)
+    st1.mark_seen("reddit:abc123")
+    st1.mark_fingerprint("fp123")
+    # имитируем старую версию логики и новый запуск
+    st1.conn.execute("UPDATE meta SET value = '2' WHERE key = 'logic_version'")
+    st1.conn.commit()
+    st2 = SeenStore(_db)
+    kept = st2.is_seen("reddit:abc123") and st2.is_duplicate("fp123")
+    print(f"[{'OK  ' if kept else 'FAIL'}] после обновления версии лид и отпечаток на месте")
+    if not kept:
+        fails += 1
 
     print("\n--- Дедупликация одинаковых заказов ---")
     a = lead_fingerprint("Нужен лендинг для крипто-проекта, бюджет 500 USDT, пишите @client")
