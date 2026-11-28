@@ -45,7 +45,16 @@ import aiohttp
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+# ВАЖНО: .env ищем и рядом со скриптом, и в текущей папке. Раньше при запуске
+# через .bat из другой папки .env не находился, BOT_TOKEN оставался пустым —
+# бот печатал карточки в консоль и НИЧЕГО не отправлял в Telegram.
+APP_DIR = Path(__file__).resolve().parent
+for _cand in (APP_DIR / ".env", Path.cwd() / ".env"):
+    if _cand.is_file():
+        load_dotenv(str(_cand), override=True)
+        break
+else:
+    load_dotenv(override=True)
 
 # Windows-консоль по умолчанию cp1251/cp866 и падает на эмодзи.
 # Переключаем вывод в UTF-8, иначе в логах появляются кракозябры.
@@ -651,6 +660,9 @@ def evaluate_website_lead(
         return False, -100, []
     if any(re.search(pat, lower_with_urls) for pat in NON_BUYER_INTENT_PATTERNS):
         return False, -100, []
+    # «ищем партнёров в команду» / «расширяем сеть подрядчиков» — набор, не заказ сайта
+    if TEAM_RECRUIT_RE.search(lower):
+        return False, -100, []
 
     # ===== ТОЛЬКО АКТУАЛЬНОЕ: старое объявление не присылаем =====
     too_old, why_old = is_too_old(combined)
@@ -1117,9 +1129,12 @@ async def audit_website_need(session: aiohttp.ClientSession, url: Optional[str])
 FXTWITTER_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; LeadFinder/1.0)"}
 
 # TLD, наиболее вероятные для крипто-проектов (порядок = приоритет)
+# Чем больше зон — тем чаще находим сайт, который у проекта реально ЕСТЬ.
+# Без этого бот писал «САЙТА НЕТ» проектам с живым сайтом (guavetrade.com и т.п.).
 CRYPTO_TLDS = [
-    "fun", "xyz", "io", "com", "org", "sol", "meme", "lol", "site", "app",
-    "network", "finance", "gg", "vip", "cc", "me", "online", "live", "world", "tech",
+    "com", "io", "xyz", "fi", "app", "org", "net", "co", "finance", "fun",
+    "sol", "meme", "lol", "site", "network", "gg", "vip", "cc", "me", "online",
+    "live", "world", "tech", "exchange", "markets", "capital", "money", "trade",
 ]
 
 # Суффиксы, которые отрезаем от имён токенов и хэндлов соцсетей
@@ -1127,6 +1142,18 @@ _HANDLE_SUFFIX_RE = re.compile(
     r"(?:_?sol|_?eth|_?base|_?ton|_?bsc|_?cto|_?coin|_?token|_?official|_?hq|"
     r"_?xyz|_?io|_?fun|_?dao|_?finance|_?ai|_?lol|_?meme|_?inu|_?cash|_?tech|"
     r"_?world|_?global|_?pro|_?app|_?site|_?hq)$"
+)
+
+
+# Для активных проб домена оставляем только самые частые зоны: перебор
+# 26 зон × 3 слага = 78 DNS-запросов на проект, источник не успевал.
+PROBE_TLDS = ["com", "io", "xyz", "fi", "app", "org", "net", "co", "finance", "fun", "gg", "sol"]
+
+# Признаки того, что на домене реально живёт крипто/DeFi-проект, а не парковка.
+DEFI_PAGE_MARKERS = (
+    "defi", "web3", "blockchain", "liquidity", "staking", "swap", "wallet",
+    "token", "crypto", "dex", "amm", "yield", "onchain", "perpetual", "perps",
+    "presale", "airdrop", "launchpad", "bridge", "restaking", "vault",
 )
 
 
@@ -1160,12 +1187,25 @@ def social_identifiers(socials: List[str]) -> List[str]:
     return list(dict.fromkeys(out))
 
 
+# Частые концовки ников: YellowProHQ -> yellowpro, HyperHive_Fi -> hyperhive
+_TRAILING_NOISE_RE = re.compile(
+    r"(?:hq|official|real|global|finance|financial|protocol|exchange|dex|x|_|\d+)$", re.I
+)
+
+
 def build_candidate_slugs(name: str, symbol: str, handles: List[str], socials: Optional[List[str]] = None) -> List[str]:
     slugs = set()
     for ident in social_identifiers(socials or []):
-        cleaned = _clean_slug(_HANDLE_SUFFIX_RE.sub("", ident.lower()))
+        raw = ident.lower()
+        cleaned = _clean_slug(_HANDLE_SUFFIX_RE.sub("", raw))
         if len(cleaned) >= 3:
             slugs.add(cleaned)
+        # ник без _/- и без концевого шума: YellowProHQ -> yellowpro
+        squashed = _clean_slug(raw)
+        trimmed = _TRAILING_NOISE_RE.sub("", squashed)
+        for cand in (squashed, trimmed):
+            if len(cand) >= 4:
+                slugs.add(cand)
     nm = re.sub(r"\(\s*\$[A-Za-z0-9]+\s*\)", "", name or "").strip()
     nm_clean = _clean_slug(nm)
     if len(nm_clean) >= 3:
@@ -1274,7 +1314,7 @@ async def _probe_domains(
     if not slugs:
         return None
     loop = asyncio.get_running_loop()
-    domains = [f"{sl}.{tld}" for sl in slugs for tld in CRYPTO_TLDS]
+    domains = [f"{sl}.{tld}" for sl in slugs for tld in PROBE_TLDS]
 
     ca_sub = (ca or "")[:12].lower()
     sym_l = (symbol or "").lower()
@@ -1317,9 +1357,13 @@ async def _probe_domains(
             return None
         if ca_sub and ca_sub in body:
             return f"https://{dom}"
-        if any(h and h in body for h in handle_ls):
+        if any(h and len(h) >= 4 and h in body for h in handle_ls):
             return f"https://{dom}"
         if sym_l and len(sym_l) >= 3 and sym_l in body and any(mk in body for mk in specific_markers):
+            return f"https://{dom}"
+        # Домен построен из названия проекта (guave -> guave.com): если по нему
+        # открывается осмысленная страница про крипту/DeFi, это сайт проекта.
+        if len(body) > 800 and any(mk in body for mk in DEFI_PAGE_MARKERS):
             return f"https://{dom}"
         if len(body) > 3000 and any(mk in body for mk in specific_markers):
             return f"https://{dom}"
@@ -1353,16 +1397,12 @@ async def discover_hidden_website(
         if not check.needs_site:
             return SiteCheck(False, "ok", f"у проекта уже есть сайт (из био соцсетей): {check.url}", check.url)
     # Даже если в био пусто, попробуем домен по нику из соцсетей
-    slug_domains = build_candidate_slugs(name, symbol, handles, socials)
-    if slug_domains:
-        quick = await _probe_domains(session, slug_domains, ca, symbol, handles)
-        if quick:
-            return SiteCheck(False, "ok", f"у проекта уже есть сайт (по нику из соцсетей): {quick}", quick)
-
+    # Один проход по доменам (раньше здесь было два одинаковых — и источник
+    # растягивался до 8 минут на цикл).
     slugs = build_candidate_slugs(name, symbol, handles, socials)
     found = await _probe_domains(session, slugs, ca, symbol, handles)
     if found:
-        return SiteCheck(False, "ok", f"у проекта уже есть сайт (найден по соцсетям/контракту): {found}", found)
+        return SiteCheck(False, "ok", f"у проекта уже есть сайт (найден по нику/контракту): {found}", found)
 
     return SiteCheck(True, "none", "сайт нигде не найден: ни в профиле, ни в био соцсетей")
 
@@ -1466,7 +1506,7 @@ class SeenStore:
 
     # Версия логики: при её смене память прошлых находок сбрасывается один раз,
     # чтобы после обновления фильтра пришли заявки, которые раньше отсекались.
-    LOGIC_VERSION = "5"
+    LOGIC_VERSION = "6"
 
     def __init__(self, db_path: Path):
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -1831,18 +1871,24 @@ async def _handle_tg_response(resp, chat_id: str = "") -> Tuple[bool, str]:
     log.warning("Отправка в чат %s не удалась (%s): %s", chat_id or "?", resp.status, body[:200])
     if resp.status == 400 and chat_id:
         return False, (
-            f"FATAL Telegram не знает получателя {chat_id}: проверь OWNER_CHAT_ID "
-            "(только цифры, нажми Start у бота)"
+            f"FATAL Telegram не может написать в {chat_id}: нажми /start у своего бота "
+            "с этого аккаунта (бот не пишет первым), затем повтори"
         )
     if resp.status in (400, 401, 403):
         return False, "FATAL " + reason
     return False, reason
 
 
+# Настроен ли реальный Telegram. Если нет — карточки идут в консоль и НЕ
+# помечаются присланными (иначе они сгорают: в консоли видел, в телеге нет,
+# а бот считает, что уже отправил).
+TG_CONFIGURED = bool(BOT_TOKEN and OWNER_CHAT_ID)
+
+
 async def send_telegram_alert(session: aiohttp.ClientSession, lead: LeadItem, dry_run: bool = False) -> bool:
-    if dry_run or not BOT_TOKEN or not OWNER_CHAT_ID:
+    if dry_run or not TG_CONFIGURED:
         _console_lead(lead)
-        return True
+        return False
 
     api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     text_html = format_telegram_html(lead)
@@ -1912,8 +1958,15 @@ async def _send_to_chat(session: aiohttp.ClientSession, api_url: str, chat_id: s
 
 async def check_telegram(session: aiohttp.ClientSession) -> bool:
     """Диагностика: доходит ли бот до Telegram (getMe)."""
-    if not BOT_TOKEN:
-        log.error("BOT_TOKEN не заполнен в .env")
+    if not BOT_TOKEN or not OWNER_CHAT_ID:
+        log.error("=" * 70)
+        log.error("BOT_TOKEN / OWNER_CHAT_ID НЕ ПРОЧИТАНЫ.")
+        log.error("Искал файл: %s", APP_DIR / ".env")
+        log.error("Файл существует: %s", "да" if (APP_DIR / ".env").is_file() else "НЕТ")
+        log.error("Причина почти всегда одна: файл называется .env.txt или бот")
+        log.error("запускается из другой папки. Проверь в проводнике «Расширения файлов».")
+        log.error("Итог: лиды печатаются в консоль и в Telegram НЕ уходят.")
+        log.error("=" * 70)
         return False
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/getMe"
     socks_proxy = TG_PROXY.lower().startswith(("socks5://", "socks4://", "socks://")) if TG_PROXY else False
@@ -1945,7 +1998,8 @@ async def _check_telegram_body(resp, session: aiohttp.ClientSession) -> bool:
             user = data.get("result") or {}
             log.info("Telegram OK: бот @%s найден.", user.get("username"))
             if OWNER_CHAT_ID:
-                log.info("OWNER_CHAT_ID: %s — отправляю тестовое сообщение…", OWNER_CHAT_ID)
+                # Отправляем в КАЖДЫЙ чат по отдельности и показываем, куда дошло.
+                # Раньше при двух ID было просто «не доставлено», без виновника.
                 test = LeadItem(
                     uid="selftest",
                     source="Проверка связи",
@@ -1956,9 +2010,22 @@ async def _check_telegram_body(resp, session: aiohttp.ClientSession) -> bool:
                     badges=["✅ ТЕСТ СВЯЗИ"],
                     fit_percent=100,
                 )
-                ok = await send_telegram_alert(session, test)
-                log.info("Тестовое сообщение: %s", "доставлено ✅" if ok else "не доставлено ❌")
-                return ok
+                api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+                text_html = format_telegram_html(test)
+                ok_any = False
+                for chat_id in (OWNER_CHAT_IDS or [OWNER_CHAT_ID]):
+                    log.info("Отправляю тест в чат %s…", chat_id)
+                    ok = await _send_to_chat(session, api_url, chat_id, text_html)
+                    if ok:
+                        ok_any = True
+                        log.info("  чат %s: доставлено ✅", chat_id)
+                    else:
+                        log.error(
+                            "  чат %s: НЕ доставлено ❌ — напиши боту /start с этого аккаунта "
+                            "(бот не может писать первым, пока ты ему не написал).", chat_id,
+                        )
+                log.info("Тестовое сообщение: %s", "доставлено ✅" if ok_any else "не доставлено ❌")
+                return ok_any
             return True
         log.error("Telegram ответил: %s", _friendly_tg_error(resp.status))
         log.error("Ответ: %s", str(data)[:300])
@@ -2085,11 +2152,26 @@ REDDIT_JUNK_TITLE = re.compile(
     r"\bnot\s+working\b|\b(?:error|issue|bug|crash)\b|\bcan'?t\s+(?:connect|login|install)\b|"
     r"\bfeature\s+request\b|\bvs\.?\b|\breview\b|\btutorial\b|\bguide\b|"
     # продаёт свои услуги, а не ищет исполнителя; набор в «ростер» без проекта
-    r"\[?for\s*hire\]?|\broster\b|\bmy\s+services\b|\bhire\s+me\b",
+    r"\[?for\s*hire\]?|\broster\b|\bmy\s+services\b|\bhire\s+me\b|"
+    # продают готовые шаблоны / наборы, а не ищут разработчика
+    r"\btemplates?\b|\btheme\b|\bboilerplate\b|\bkit\b|\bstarter\b|"
+    # не веб-дизайн: логотипы, HR, продажи, маркетинг
+    r"\blogo\b|\blogotype\b|\bbrand\s+identity\b|\billustrat|"
+    r"\bhr\s+manager\b|\brecruiter\b|\btalent\s+acquisition\b|\bsales\s+(?:rep|manager|partner)|"
+    r"\bmarketing\s+manager\b|\bseo\s+specialist\b|\bvideo\s+editor\b",
     re.I,
 )
 
 # Комиссия/процент от продаж — это не заказ на сайт, а вербовка продавцов.
+# «Ищем партнёров в команду», «расширяем сеть подрядчиков» — это набор
+# сотрудников, а не заказчику нужен сайт.
+TEAM_RECRUIT_RE = re.compile(
+    r"long[- ]term\s+development\s+partners?|expand\s+our\s+network|"
+    r"join\s+(?:our|the)\s+team|looking\s+for\s+(?:partners|teammates|co-?founders)|"
+    r"ищем\s+(?:в\s+команду|партн[её]ров)|расширяем\s+(?:команду|сеть)",
+    re.I,
+)
+
 REDDIT_COMMISSION_ONLY = re.compile(
     r"\bcommission\s+only\b|\bcommission[- ]based\b|\b\d{2}\s?%\s*commission\b|"
     r"\bsales\s+partner|\brevenue\s+share\b|\baffiliate\s+program|\bmlm\b|"
@@ -2666,10 +2748,18 @@ async def fetch_web3_freelance_boards(
             if "💎 CRYPTO/WEB3" not in badges:
                 badges.insert(0, "💎 ОПЛАТА В КРИПТЕ")
             full_url = f"https://laborx.com{href}"
+            # Заголовок LaborX часто = «Communication» / «Front End Web Programming»
+            # (это раздел, а не название вакансии). Берём строку «Looking for …».
+            real_title = title
+            tm = re.search(r"\b(?:Looking for|Hiring|Need(?:ing)?|Seeking|We are looking for)([^.!?]{10,140})", card_text)
+            if tm:
+                # обрезаем по первой смысловой границе, чтобы не тянуть тело вакансии
+                frag = re.split(r"\s+(?:We|I|Our|You|The company|About)\b", tm.group(1))[0]
+                real_title = " ".join(frag.split()[:12]).strip()
             lead = LeadItem(
                 uid=f"laborx:{href}",
                 source="LaborX (Crypto Freelance)",
-                title=title,
+                title=real_title,
                 body=card_text,
                 url=full_url,
                 contact=full_url,
@@ -2816,7 +2906,14 @@ async def dispatch_leads(
             break
         await asyncio.sleep(0.8)
 
-    already = len(matched_leads) - new_count - dups
+    if new_count == 0 and not dups and not skipped_site and matched_leads and not TG_CONFIGURED:
+        log.warning(
+            "%s: Telegram НЕ настроен (BOT_TOKEN/OWNER_CHAT_ID пустые) — лиды не помечены "
+            "присланными и придут снова, когда настроишь. Запусти: python bot.py --check-tg",
+            label,
+        )
+    processed = new_count + dups + skipped_site
+    already = max(0, len(matched_leads) - processed)
     extra = f" (уже присылал ранее: {already})" if already > 0 else ""
     if dups:
         extra += f" (дублей отсечено: {dups})"
@@ -2964,6 +3061,10 @@ FILTER_CASES: List[Tuple[str, bool]] = [
     # реальный дизайн сайта по-прежнему проходит
     ("Нужен лендинг для SaaS, бюджет обсуждаем, без созвонов только текст", True),
     ("Need a modern landing page redesign for my SaaS website, pay in USDT", True),
+    # ===== v2.5 (по логу): набор в команду/партнёры — не заказ сайта =====
+    ("Looking for Long-Term Development Partners (US / EU). We're currently building a promising SaaS "
+     "product and looking to expand our network by connecting with reliable, motivated professionals", False),
+    ("Ищем партнёров и расширяем сеть подрядчиков, пишите", False),
     # --- ДОЛЖНО ОТСЕЧЬСЯ ---
     ("делаю сайты на тильде, обращайтесь", False),
     ("[For Hire] I design landing pages in Framer, $500", False),
@@ -3096,6 +3197,15 @@ def run_offline_selftest() -> int:
             fails += 1
         print(f"[{mark}] {u} -> placeholder={got}")
 
+    print("\n--- Защита от «регекса, который совпадает со всем» ---")
+    # Такой баг уже дважды проскакивал (висячий «|» в конце шаблона) и глушил ВСЕ лиды.
+    for _rx_name, _rx in (("REDDIT_JUNK_TITLE", REDDIT_JUNK_TITLE),
+                          ("REDDIT_COMMISSION_ONLY", REDDIT_COMMISSION_ONLY)):
+        hole = bool(_rx.search(""))
+        if hole:
+            fails += 1
+        print(f"[{'OK  ' if not hole else 'FAIL'}] {_rx_name}: не совпадает с пустой строкой")
+
     print("\n--- Reddit: только заказы, без трепа ---")
     reddit_cases = [
         ("[HIRING] Need a landing page for my DeFi project, budget 1500 USDT", "forhire", True),
@@ -3111,6 +3221,11 @@ def run_offline_selftest() -> int:
         ("[HIRING] UK Sales Partners – 50% Commission, remote", "forhire", False),
         ("[HIRING / ROSTER] Looking for designer for our roster", "DesignJobs", False),
         ("[FOR HIRE] I build Framer sites for $500", "forhire", False),
+        ("Modern, conversion-focused website templates, 100% customizable", "webflow", False),
+        ("[HIRING] Detail-Oriented Logo Designer – Recreate Existing Logo ($20–$50)", "DesignJobs", False),
+        ("[Hiring] Remote HR Manager (Talent Acquisition) – $30/hour", "forhire", False),
+        ("[TASK] Need professional website developer", "slavelabour", True),
+        ("I Need to Hire A Web Developer. Help!", "smallbusiness", True),
     ]
     for rtitle, rsub, expected in reddit_cases:
         got = reddit_post_is_wanted(rtitle, "", rsub)
