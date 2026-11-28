@@ -56,6 +56,13 @@ for _cand in (APP_DIR / ".env", Path.cwd() / ".env"):
 else:
     load_dotenv(override=True)
 
+# Необязательный отдельный файл для Discord: чтобы можно было вписать токен,
+# нередактируя основной .env. Если файла нет — просто пропускаем.
+for _extra in (APP_DIR / "discord.env", Path.cwd() / "discord.env"):
+    if _extra.is_file():
+        load_dotenv(str(_extra), override=True)
+        break
+
 # Windows-консоль по умолчанию cp1251/cp866 и падает на эмодзи.
 # Переключаем вывод в UTF-8, иначе в логах появляются кракозябры.
 for _stream in (sys.stdout, sys.stderr):
