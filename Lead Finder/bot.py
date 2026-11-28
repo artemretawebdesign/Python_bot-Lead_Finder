@@ -569,7 +569,11 @@ BUY_INTENT_PATTERNS = [
     r"\bищу\b|\bищем\b|\bищет\b|\bищут\b|\bв\s+поиске\b",
     r"(?:need|looking\s+for|help\s+(?:me|us)\s+with)\s+(?:\w+\s+){0,3}(?:website|site|landing|designer|developer|redesign|framer)",
     r"бюджет|готов\w*\s+оплат|предоплат|оплачу|сколько\s+стоит|прайс|цен[аы]\s+за",
-    r"\bhiring\b|\bneed\s+(?:a|an|someone|help)\b|\blooking\s+for\b|\bwho\s+can\b",
+    # ВАЖНО: «looking for» без объекта ловил «Looking for an Android app to manage
+    # my Docker containers» — то есть ищущего ПРИЛОЖЕНИЕ, а не сайт. Требуем объект.
+    r"\bhiring\b|\bneed\s+someone\b|\bwho\s+can\s+(?:build|design|make)\b|"
+    r"\blooking\s+for\s+(?:someone|somebody|a\s+(?:web|website|landing|framer|webflow)\s*(?:designer|developer|guy|person)?)\b|"
+    r"\blooking\s+for\s+(?:a|an|someone)\s+\w*\s*to\s+(?:build|design|redesign|create|make)\b",
     r"\bhire\b|\bwe\s+need\b|\bi\s+need\b|\bhelp\s+(?:me|us)\b",
     r"\bbudget\b|\bpay\b|\bpaid\b|\bpayment\b|\brate\b|\bquote\b|\bprice\b|\bcost\b",
     r"\bdm\s+me\b|\bpm\s+me\b|\btelegram\b|\bdiscord\b|\bdm\b|\bwrite\s+to\b",
@@ -1506,7 +1510,7 @@ class SeenStore:
 
     # Версия логики: при её смене память прошлых находок сбрасывается один раз,
     # чтобы после обновления фильтра пришли заявки, которые раньше отсекались.
-    LOGIC_VERSION = "6"
+    LOGIC_VERSION = "7"
 
     def __init__(self, db_path: Path):
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -2058,6 +2062,8 @@ async def check_lead_site(
 def apply_site_check(lead: LeadItem, check: SiteCheck) -> LeadItem:
     """Переносит результат аудита сайта в карточку и корректирует приоритет."""
     lead.site_status = f"{check.label}: {check.reason}"
+    if check.status == "none" and lead.site_urls:
+        lead.site_status += f" (проверил: {', '.join(_host_of(u) for u in lead.site_urls[:3])})"
     # Ссылку на «их сайт» показываем только если это правда их сайт
     lead.site_url = check.url if (not check.needs_site or check.status in ("weak", "broken")) else ""
     if check.needs_site:
@@ -2303,6 +2309,10 @@ async def fetch_reddit_arcticshift(
             lead.site_urls = extract_site_urls(selftext)
             leads.append(lead)
 
+    # Уже присыланные лиды не аудируем повторно — на это уходили десятки секунд
+    # каждый цикл, и источник выглядел «мёртвым», хотя просто тратил время.
+    if store is not None:
+        leads = [l for l in leads if not store.is_seen(l.uid)]
     leads = await attach_site_status(session, store, leads)
     return scanned, leads
 
@@ -2467,13 +2477,24 @@ async def fetch_crypto_projects_without_website(
                     slug = str(p.get("slug") or p.get("name") or "").lower().replace(" ", "-")
                     tvl = float(p.get("tvl") or 0)
                     cat = str(p.get("category") or "Web3")
+                    # DefiLlama может отдать сайт как url, website или в url-списке
+                    _sites: List[str] = []
+                    for _k in ("url", "website", "site"):
+                        _v = str(p.get(_k) or "").strip()
+                        if _v:
+                            _sites.append(_v)
+                    for _v in (p.get("urls") or p.get("websites") or []):
+                        if isinstance(_v, dict):
+                            _v = _v.get("url") or _v.get("website") or ""
+                        if isinstance(_v, str) and _v.strip():
+                            _sites.append(_v.strip())
+                    _sites = list(dict.fromkeys([u for u in _sites if u and "." in u]))
                     candidates[f"defillama:{slug}"] = {
                         "uid": f"defillama:{slug}",
                         "source": f"DefiLlama ({cat})",
                         "name": str(p.get("name") or ""),
-                        "website": str(p.get("url") or "").strip(),
-                        "website_list": [u for u in [str(p.get("url") or "").strip(),
-                                                     str(p.get(" website") or "").strip()] if u],
+                        "website": _sites[0] if _sites else "",
+                        "website_list": _sites,
                         "socials": [f"https://x.com/{tw}"],
                         "url": f"https://defillama.com/protocol/{slug}",
                         "ca": "",
@@ -2836,6 +2857,8 @@ async def fetch_web3_freelance_boards(
     except Exception:
         pass
 
+    if store is not None:
+        leads = [l for l in leads if not store.is_seen(l.uid)]
     leads = await attach_site_status(session, store, leads, concurrency=8)
     return scanned, leads
 
@@ -2885,6 +2908,7 @@ async def dispatch_leads(
                 store.mark_seen(lead.uid)
                 continue
             lead = apply_site_check(lead, check)
+            lead.site_urls = urls
         # Один и тот же заказ в разных каналах / перепост
         fp = lead.fingerprint or lead_fingerprint(f"{lead.title} {lead.body}")
         lead.fingerprint = fp
@@ -3061,6 +3085,11 @@ FILTER_CASES: List[Tuple[str, bool]] = [
     # реальный дизайн сайта по-прежнему проходит
     ("Нужен лендинг для SaaS, бюджет обсуждаем, без созвонов только текст", True),
     ("Need a modern landing page redesign for my SaaS website, pay in USDT", True),
+    # ===== v2.6 (по скрину): «ищу ПРИЛОЖЕНИЕ», а не исполнителя сайта =====
+    ("Looking for an Android app to manage my Docker containers. Can you ppl suggest any "
+     "Android apps that can connect to either one and give me a better UI?", False),
+    ("Can someone suggest a good crypto wallet app? I hate the web UIs", False),
+    ("Looking for someone to build a landing page for my DeFi project, paying in USDT", True),
     # ===== v2.5 (по логу): набор в команду/партнёры — не заказ сайта =====
     ("Looking for Long-Term Development Partners (US / EU). We're currently building a promising SaaS "
      "product and looking to expand our network by connecting with reliable, motivated professionals", False),
