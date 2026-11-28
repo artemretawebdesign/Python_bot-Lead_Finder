@@ -1,0 +1,102 @@
+==============================================================
+ ТЕГИ И ЗАПРОСЫ — ЧТО ДОБАВЛЕНО В v3.2 И ПОЧЕМУ РАБОТАЕТ
+==============================================================
+
+Итого сейчас: 82 сабреддита + 202 поисковых запроса = 284 запроса за цикл.
+
+--------------------------------------------------------------
+ 1. ПОЧЕМУ СТАРЫЕ ТЕГИ ДАВАЛИ МАЛО
+--------------------------------------------------------------
+Поиск искал слово "website". Заказчики пишут короче:
+
+  "Need a one page site"        -> было: не находилось
+  "My business has no website"  -> было: не находилось
+  "Coming soon page"            -> было: не находилось
+  "Shopify store setup"         -> было: не находилось
+
+Теперь в фильтре 20 формулировок вместо 8.
+
+--------------------------------------------------------------
+ 2. НОВЫЕ ТЕГИ — САМЫЕ КОНВЕРСИОННЫЕ
+--------------------------------------------------------------
+Прямые просьбы (заказчик уже готов платить):
+  need a website built        build my site
+  one page site               single page
+  coming soon page            waitlist page
+  sales page                  online store
+  store setup                 no website
+  site build                  my business needs a website
+
+Платформы (заказчик называет CMS, а не "сайт"):
+  ghost        webstudio     gutenberg     divi
+  breakdance   bricks builder
+  framer developer         webflow developer
+  squarespace  wix          shopify
+  tilda        carrd         notion site
+  webflow to framer
+
+--------------------------------------------------------------
+ 3. МАЛЫЙ БИЗНЕС — ГЛАВНЫЙ ИСТОЧНИК "НЕТ САЙТА"
+--------------------------------------------------------------
+r/smallbusiness:
+  need website        get a website       no website
+  website builder     website cost        redesign website
+
+r/Entrepreneur:
+  website for my business    need website
+  build website              website cost
+
+r/startups:   marketing site   website for   landing page design
+r/SaaS:       marketing website   product page
+r/indiehackers: landing page   waitlist
+
+Почему это важно: у малого бизнеса сайта нет физически —
+это и есть твой идеальный клиент, а не тот, кто "хочет
+улучшить то, что уже есть".
+
+--------------------------------------------------------------
+ 4. МАГАЗИНЫ И ЛОКАЛЬНЫЙ БИЗНЕС
+--------------------------------------------------------------
+r/ecommerce:            store setup   shopify developer
+                        website redesign
+r/Shopify:              store design   theme customization
+r/restaurateur, r/BarOwners, r/smallbusinessowner:  website
+
+Рестораны и бары — почти всегда без сайта, но с деньгами.
+
+--------------------------------------------------------------
+ 5. КРИПТО — ПРЕСЕЙЛ-СТРАНИЦЫ (ДОРОГО ПЛАТЯТ)
+--------------------------------------------------------------
+  solana + presale page
+  CryptoMoonShots + presale page
+  memecoins + website dev
+  Web3 + dapp landing
+  SolanaDev + landing page
+  defi + website dev
+
+Крипто-проекты платят в USDT и не торгуются за цену.
+
+--------------------------------------------------------------
+ 6. ЧТО ДОБАВИТЬ САМОМУ В discord.env / TG
+--------------------------------------------------------------
+Каналы Discord ищи по словам:
+  #hiring   #jobs   #for-hire   #web-design   #freelance
+  #look-for-work (не бери)   #gigs   #marketplace
+
+Telegram — каналы с "заказ" в названии:
+  zakaz_site   landing_orders   web_design_zakaz
+
+--------------------------------------------------------------
+ 7. ЧЕГО НЕ ДОБАВЛЯТЬ НИКОГДА
+--------------------------------------------------------------
+Эти теги дают мусор, проверено:
+  "how to"        — учатся, не заказывают
+  "tutorial"      — то же
+  "template"      — покупают шаблон за 20$, не заказ
+  "free"          — не платят
+  "recommendation" — просят совет, не работу
+  "feedback"      — показывают своё, не заказывают
+  "salary"        — вакансия в штат
+  "intern"        — бесплатно
+
+Фильтр их и так режет, но не трать на них запросы.
