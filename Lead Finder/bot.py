@@ -56,6 +56,13 @@ for _cand in (APP_DIR / ".env", Path.cwd() / ".env"):
 else:
     load_dotenv(override=True)
 
+# Необязательный отдельный файл для Discord: чтобы можно было вписать токен,
+# нередактируя основной .env. Если файла нет — просто пропускаем.
+for _extra in (APP_DIR / "discord.env", Path.cwd() / "discord.env"):
+    if _extra.is_file():
+        load_dotenv(str(_extra), override=True)
+        break
+
 # Windows-консоль по умолчанию cp1251/cp866 и падает на эмодзи.
 # Переключаем вывод в UTF-8, иначе в логах появляются кракозябры.
 for _stream in (sys.stdout, sys.stderr):
@@ -89,7 +96,15 @@ DEFAULT_TG_CHANNELS = (
     "landingpage_zakaz,zakazy_na_sayty,webdesign_orders,design_jobs_ru,"
     "hire_a_designer,webdev_jobs,crypto_design_jobs,smm_and_web,sitebuilders,"
     "framer_jobs,webflow_jobs,web3_dev_jobs,dizain_zakazy,web_studio_orders,"
-    "site_orders_ru,zakaz_landing,freelance_design_ru,crypto_web3_jobs"
+    "site_orders_ru,zakaz_landing,freelance_design_ru,crypto_web3_jobs,"
+    # доп. пул: фриланс-биржи и заказы (часть может не существовать — пропустим молча)
+    "freelancehunt_orders,kwork_zakazy,flru_orders,webdesign_zakazy,"
+    "designers_work,zakaz_na_sait,dizayn_zakazy,verstka_zakazy,"
+    "it_freelance_ru,web_freelance_ru,razrabotka_saitov_zakaz,freelance_jobs_ru,"
+    "kripta_zakazy,nft_zakazy,blockchain_zakazy,defi_zakazy,"
+    "web3_hiring,jobs_web3,crypto_job_board,token_zakazy,"
+    "frontend_zakazy,uiux_zakazy,mobile_zakazy,design_hiring,"
+    "freelance_work_ru,remote_jobs_ru,digital_zakazy,site_dev_orders"
 )
 
 DEFAULT_SUBREDDITS = (
@@ -102,7 +117,15 @@ DEFAULT_SUBREDDITS = (
     "Wordpress,WIX,squarespace,webhosting,smallbusinessowner,web_design_india,"
     "websitedesign,digital_marketing,web_design_help,web_development,ui_design,"
     "webdesigncompany,ShopifyeCommerce,entrepreneurideas,smallbiz,NoCode,"
-    "selfhosted,business,techstartups,productivity"
+    "selfhosted,business,techstartups,productivity,"
+    # доп. пул: где реально ищут исполнителей на сайт
+    "WebsiteDesign,hiring,jobbit,DesignJobsBoard,forhire_web,"
+    "web_design_jobs,frontend,reactjs,nextjs,WordpressHelp,"
+    "DigitalMarketing,SEO,linkbuilding,emailmarketing,"
+    "DeFi_Jobs,cryptojobs,NFTs,altcoin,SolanaMemeCoins,"
+    "memecoins,ethdev,BSCMoonShots,"
+    "agency,consulting,freelancers,WorkOnline,beermoney,"
+    "juststart,sidehustle,IMadeThis,alphaandbetausers"
 )
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -122,7 +145,9 @@ MIN_DEX_LIQUIDITY_USD = float(os.getenv("MIN_DEX_LIQUIDITY_USD", "1500"))
 # Отдельного ограничения «не брать крупные проекты» больше нет.
 # MAX_PROJECT_RAISED_M оставлен только для обратной совместимости с .env.
 MAX_PROJECT_RAISED_M = float(os.getenv("MAX_PROJECT_RAISED_M", "0") or 0)
-MAX_LEADS_PER_SOURCE_PER_CYCLE = int(os.getenv("MAX_LEADS_PER_SOURCE_PER_CYCLE", "25"))
+# Сколько карточек максимум за цикл на источник. Поднято: раньше 25 резало
+# поток, даже когда подходящих было больше.
+MAX_LEADS_PER_SOURCE_PER_CYCLE = int(os.getenv("MAX_LEADS_PER_SOURCE_PER_CYCLE", "100"))
 
 BANNED_HR_CHANNELS = {
     "zarubezhom_jobs", "digital_rabota", "theyseeku", "normrabota", "workoo",
@@ -168,6 +193,18 @@ WEB3_BOARDS_POLL_SECONDS = int(os.getenv("WEB3_BOARDS_POLL_SECONDS", "240"))
 # Hacker News «SEEKING FREELANCER» — свежие англоязычные заказы, часто с бюджетом
 ENABLE_HN = os.getenv("ENABLE_HN", "true").lower() == "true"
 HN_POLL_SECONDS = int(os.getenv("HN_POLL_SECONDS", "900"))
+
+# Фриланс-биржи по RSS: открытые заказы без ключей и аккаунтов
+ENABLE_FEEDS = os.getenv("ENABLE_FEEDS", "true").lower() == "true"
+FEEDS_POLL_SECONDS = int(os.getenv("FEEDS_POLL_SECONDS", "600"))
+ENABLE_SE = os.getenv("ENABLE_SE", "true").lower() == "true"
+SE_POLL_SECONDS = int(os.getenv("SE_POLL_SECONDS", "1200"))
+ENABLE_GH = os.getenv("ENABLE_GH", "true").lower() == "true"
+GH_POLL_SECONDS = int(os.getenv("GH_POLL_SECONDS", "900"))
+
+# Биржи с открытым API: один запрос = сотни вакансий
+ENABLE_OPEN_APIS = os.getenv("ENABLE_OPEN_APIS", "true").lower() == "true"
+OPEN_APIS_POLL_SECONDS = int(os.getenv("OPEN_APIS_POLL_SECONDS", "900"))
 
 # Оффер/условия работы: без жёстких чисел и без созвонов.
 # Ретраи отправки в Telegram (VPN/прокси часто «икает»)
@@ -561,6 +598,12 @@ BUY_INTENT_PATTERNS = [
     r"кто\s+(?:может|сделает|возьмется|возьмётся|умеет|делает)\s+(?:сделать|создать|сайт|лендинг)",
     # «нужен сайт», «нужен редизайн сайта», «нужна помощь с сайтом», «нужен дизайнер»...
     r"\bнуж\w*\b|\bнеобходим\w*\b|\bтребуется\b|\bпонадобится\b",
+    # «Anyone available to redesign…», «Bounty: build a landing page»,
+    # «Our site is outdated, looking to revamp» — реальные заказы, раньше терялись
+    r"\banyone\s+(?:available|interested|here)\b|\bavailable\s+to\s+(?:build|design|make)\b|"
+    r"\bbounty\b|\bpaid\s+(?:gig|work|project)\b|\bwill\s+pay\b|\bpaying\s+(?:well|in)\b|"
+    r"\b(?:looking|want|need)\s+to\s+(?:revamp|redesign|rebuild|refresh)\b|"
+    r"\b(?:site|website)\s+is\s+(?:outdated|old|dated|terrible|broken)\b",
     # просьбы порекомендовать исполнителя
     r"посоветуйте|порекомендуйте|порекомендуй|подскажите|рекомендуйте",
     # «кто может / кто делает / кто возьмётся»
@@ -569,7 +612,11 @@ BUY_INTENT_PATTERNS = [
     r"\bищу\b|\bищем\b|\bищет\b|\bищут\b|\bв\s+поиске\b",
     r"(?:need|looking\s+for|help\s+(?:me|us)\s+with)\s+(?:\w+\s+){0,3}(?:website|site|landing|designer|developer|redesign|framer)",
     r"бюджет|готов\w*\s+оплат|предоплат|оплачу|сколько\s+стоит|прайс|цен[аы]\s+за",
-    r"\bhiring\b|\bneed\s+(?:a|an|someone|help)\b|\blooking\s+for\b|\bwho\s+can\b",
+    # ВАЖНО: «looking for» без объекта ловил «Looking for an Android app to manage
+    # my Docker containers» — то есть ищущего ПРИЛОЖЕНИЕ, а не сайт. Требуем объект.
+    r"\bhiring\b|\bneed\s+someone\b|\bwho\s+can\s+(?:build|design|make)\b|"
+    r"\blooking\s+for\s+(?:someone|somebody|a\s+(?:web|website|landing|framer|webflow)\s*(?:designer|developer|guy|person)?)\b|"
+    r"\blooking\s+for\s+(?:a|an|someone)\s+\w*\s*to\s+(?:build|design|redesign|create|make)\b",
     r"\bhire\b|\bwe\s+need\b|\bi\s+need\b|\bhelp\s+(?:me|us)\b",
     r"\bbudget\b|\bpay\b|\bpaid\b|\bpayment\b|\brate\b|\bquote\b|\bprice\b|\bcost\b",
     r"\bdm\s+me\b|\bpm\s+me\b|\btelegram\b|\bdiscord\b|\bdm\b|\bwrite\s+to\b",
@@ -662,6 +709,11 @@ def evaluate_website_lead(
         return False, -100, []
     # «ищем партнёров в команду» / «расширяем сеть подрядчиков» — набор, не заказ сайта
     if TEAM_RECRUIT_RE.search(lower):
+        return False, -100, []
+    # «New Role: … Is Hiring a Product Designer» — вакансия в штат, не заказ сайта
+    if HIRING_ROLE_RE.search(lower) and re.search(
+        r"\b(?:is hiring|we're hiring|we are hiring|new role|job opening)\b", lower
+    ):
         return False, -100, []
 
     # ===== ТОЛЬКО АКТУАЛЬНОЕ: старое объявление не присылаем =====
@@ -1369,7 +1421,13 @@ async def _probe_domains(
             return f"https://{dom}"
         return None
 
-    results = await asyncio.gather(*(probe(d) for d in domains))
+    probe_sem = asyncio.Semaphore(int(os.getenv("DOMAIN_PROBE_CONCURRENCY", "40")))
+
+    async def _probe_limited(d: str) -> Optional[str]:
+        async with probe_sem:
+            return await probe(d)
+
+    results = await asyncio.gather(*(_probe_limited(d) for d in domains))
     for res in results:
         if res:
             return res
@@ -1476,6 +1534,482 @@ async def fetch_hackernews_freelancer(
 
 
 # =====================================================================
+# ПОТОК 6: ФРИЛАНС-БИРЖИ С ОТКРЫТЫМИ ЗАКАЗАМИ (RSS, без ключей)
+# ---------------------------------------------------------------------
+# Freelancer.com / PeoplePerHour / Weworkremotely отдают открытые проекты
+# через RSS. Это самый жирный бесплатный поток заказов «нужен сайт».
+# =====================================================================
+
+JOB_FEEDS = [
+    ("Freelancer.com", "https://www.freelancer.com/rss.xml"),
+    ("PeoplePerHour", "https://www.peopleperhour.com/rss/jobs"),
+    ("WWR", "https://weworkremotely.com/categories/remote-design-jobs.rss"),
+    ("WWR-dev", "https://weworkremotely.com/categories/remote-programming-jobs.rss"),
+    ("Remotive", "https://remotive.com/remote-jobs/feed/design"),
+    ("Jobspresso", "https://jobspresso.co/?feed=job_feed&job_categories=design"),
+    # агрегаторы заказов на фриланс
+    ("FreelanceRU", "https://freelance.ru/rss/"),
+    ("FL.ru", "https://www.fl.ru/rss/all.xml"),
+    ("Kwork", "https://kwork.ru/rss"),
+    ("Weblance", "https://weblancer.net/rss/"),
+    ("FreelanceHunt", "https://freelancehunt.com/rss/projects"),
+    ("Upwork", "https://www.upwork.com/ab/feed/jobs/rss?q=website"),
+    ("Guru", "https://www.guru.com/rss/jobs/"),
+    ("DesignCrowd", "https://www.designcrowd.com/rss"),
+]
+
+
+def _rss_items(xml_text: str) -> List[dict]:
+    """Разбор RSS/Atom регулярками: не зависит от lxml и не теряет поля."""
+    out: List[dict] = []
+    if not xml_text:
+        return out
+    import warnings as _w
+    _w.filterwarnings("ignore")
+    blocks = [m.group(0) for m in re.finditer(r"<(?:item|entry)\b.*?</(?:item|entry)>", xml_text, re.S | re.I)]
+    if not blocks:
+        return out
+    for block in blocks:
+        def _tag(name: str) -> str:
+            m = re.search(rf"<{name}\b[^>]*>(.*?)</{name}>", block, re.S | re.I)
+            if not m:
+                return ""
+            return BeautifulSoup(m.group(1), "html.parser").get_text(" ", strip=True).strip()
+
+        link = ""
+        lm = re.search(r"""<link\b[^>]*href=["']([^"']+)["']""", block, re.I)
+        if lm:
+            link = lm.group(1).strip()
+        if not link:
+            link = _tag("link").strip()
+        if not link:
+            lm2 = re.search(r"<guid\b[^>]*>(.*?)</guid>", block, re.S | re.I)
+            if lm2 and lm2.group(1).strip().startswith("http"):
+                link = lm2.group(1).strip()
+        out.append({
+            "title": _tag("title"),
+            "desc": _tag("description") or _tag("summary") or _tag("content"),
+            "link": link,
+            "date": _tag("pubDate") or _tag("published") or _tag("updated"),
+        })
+    return out
+
+
+def _parse_feed_date(raw) -> Optional[datetime]:
+    raw = str(raw or "").strip()
+    if not raw:
+        return None
+    # unix-время (Arbeitnow, RemoteOK отдают epoch)
+    if raw.isdigit() and len(raw) >= 9:
+        try:
+            return datetime.fromtimestamp(int(raw), tz=timezone.utc)
+        except (ValueError, OSError):
+            return None
+    for fmt in ("%a, %d %b %Y %H:%M:%S %z", "%a, %d %b %Y %H:%M:%S %Z",
+                "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.strptime(raw, fmt)
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+async def fetch_freelance_feeds(
+    session: aiohttp.ClientSession, store: Optional["SeenStore"] = None
+) -> Tuple[int, List[LeadItem]]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/rss+xml, application/xml, text/xml, */*",
+    }
+    cutoff = datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)
+    leads: List[LeadItem] = []
+    scanned = 0
+
+    async def one(name: str, url: str) -> Tuple[str, List[dict]]:
+        try:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=25)) as r:
+                if r.status != 200:
+                    return name, []
+                return name, _rss_items(await r.text(errors="ignore"))
+        except Exception:
+            return name, []
+
+    for name, items in await asyncio.gather(*(one(n, u) for n, u in JOB_FEEDS)):
+        for it in items:
+            scanned += 1
+            title = it["title"]
+            desc = it["desc"]
+            link = it["link"]
+            if not title or not link:
+                continue
+            published = _parse_feed_date(it["date"])
+            if published and published < cutoff:
+                continue
+            is_match, fit, badges = evaluate_website_lead(
+                desc, title=title, is_english_source=True, min_score=MIN_BUY_INTENT_SCORE
+            )
+            if not is_match:
+                continue
+            lead = LeadItem(
+                uid=f"feed:{name}:{hashlib.md5(link.encode()).hexdigest()[:16]}",
+                source=f"{name}",
+                title=title[:160],
+                body=(desc or title)[:900],
+                url=link,
+                contact=link,
+                badges=badges,
+                fit_percent=fit,
+                published=published,
+                fingerprint=lead_fingerprint(f"{title} {desc}"),
+            )
+            lead.site_urls = extract_site_urls(desc)
+            leads.append(lead)
+
+    if store is not None:
+        leads = [l for l in leads if not store.is_seen(l.uid)]
+    leads = await attach_site_status(session, store, leads, concurrency=10)
+    return scanned, leads
+
+
+# =====================================================================
+# ПОТОК 7: STACK EXCHANGE (Webmasters / Freelancing) — API, без ключа
+# ---------------------------------------------------------------------
+
+SE_SITES = [("webmasters", "Webmasters"), ("freelancing", "Freelancing")]
+SE_API = ("https://api.stackexchange.com/2.3/questions?site={site}"
+          "&fromdate={fd}&order=desc&sort=creation&pagesize=50")
+
+
+async def fetch_stackexchange(
+    session: aiohttp.ClientSession, store: Optional["SeenStore"] = None
+) -> Tuple[int, List[LeadItem]]:
+    headers = {"User-Agent": "Mozilla/5.0"}
+    cutoff = datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)
+    fd = int(cutoff.timestamp())
+    leads: List[LeadItem] = []
+    scanned = 0
+
+    async def one(site: str, label: str) -> List[dict]:
+        try:
+            async with session.get(SE_API.format(site=site, fd=fd), headers=headers,
+                                   timeout=aiohttp.ClientTimeout(total=25)) as r:
+                if r.status != 200:
+                    return []
+                return (await r.json()).get("items") or []
+        except Exception:
+            return []
+
+    for (site, label), items in zip(SE_SITES, await asyncio.gather(*(one(s, l) for s, l in SE_SITES))):
+        for q in items:
+            scanned += 1
+            title = str(q.get("title") or "")
+            link = str(q.get("link") or "")
+            if not title or not link:
+                continue
+            owner = (q.get("owner") or {}).get("display_name") or "user"
+            published = None
+            if q.get("creation_date"):
+                published = datetime.fromtimestamp(int(q["creation_date"]), tz=timezone.utc)
+            is_match, fit, badges = evaluate_website_lead(
+                title, title=title, is_english_source=True, min_score=MIN_BUY_INTENT_SCORE
+            )
+            if not is_match:
+                continue
+            lead = LeadItem(
+                uid=f"se:{site}:{q.get('question_id')}",
+                source=f"StackExchange ({label})",
+                title=title[:160],
+                body=title,
+                url=link,
+                contact=f"{owner} — {link}",
+                badges=badges,
+                fit_percent=fit,
+                published=published,
+                fingerprint=lead_fingerprint(title),
+            )
+            lead.site_urls = []
+            leads.append(lead)
+
+    if store is not None:
+        leads = [l for l in leads if not store.is_seen(l.uid)]
+    leads = await attach_site_status(session, store, leads, concurrency=10)
+    return scanned, leads
+
+
+# =====================================================================
+# ПОТОК 8: GITHUB ISSUES «hiring» / «looking for a developer» (API, без ключа)
+# ---------------------------------------------------------------------
+
+GH_SEARCH = ("https://api.github.com/search/issues?q={q}+in:title+type:issue"
+             "&sort=created&order=desc&per_page=50")
+
+
+async def fetch_github_hiring(
+    session: aiohttp.ClientSession, store: Optional["SeenStore"] = None
+) -> Tuple[int, List[LeadItem]]:
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/vnd.github+json"}
+    cutoff = datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)
+    queries = [
+        '"hiring" website', '"hiring" designer', '"looking for" developer website',
+        '"need a" website', '"paid" landing page', '"hiring" "web developer"',
+        '"bounty" website', '"hiring" "framer"', '"hiring" "landing page"',
+        '"need" "web designer"', '"paid" "web designer"', '"looking for" "web designer"',
+    ]
+    leads: List[LeadItem] = []
+    scanned = 0
+
+    async def one(q: str) -> List[dict]:
+        try:
+            async with session.get(GH_SEARCH.format(q=urllib.parse.quote(q)), headers=headers,
+                                   timeout=aiohttp.ClientTimeout(total=25)) as r:
+                if r.status != 200:
+                    return []
+                return (await r.json()).get("items") or []
+        except Exception:
+            return []
+
+    for items in await asyncio.gather(*(one(q) for q in queries)):
+        for it in items:
+            scanned += 1
+            title = str(it.get("title") or "")
+            body = str(it.get("body") or "")
+            link = str(it.get("html_url") or "")
+            if not title or not link:
+                continue
+            published = None
+            if it.get("created_at"):
+                try:
+                    published = datetime.fromisoformat(str(it["created_at"]).replace("Z", "+00:00"))
+                except ValueError:
+                    published = None
+            if published and published < cutoff:
+                continue
+            is_match, fit, badges = evaluate_website_lead(
+                body[:2000], title=title, is_english_source=True, min_score=MIN_BUY_INTENT_SCORE
+            )
+            if not is_match:
+                continue
+            repo = (it.get("repository_url") or "").rsplit("/", 2)[-2:]
+            lead = LeadItem(
+                uid=f"gh:{it.get('id')}",
+                source=f"GitHub ({'/'.join(repo)})" if repo else "GitHub",
+                title=title[:160],
+                body=(body or title)[:900],
+                url=link,
+                contact=str((it.get("user") or {}).get("login") or link),
+                badges=badges,
+                fit_percent=fit,
+                published=published,
+                fingerprint=lead_fingerprint(f"{title} {body[:300]}"),
+            )
+            lead.site_urls = extract_site_urls(body[:1500])
+            leads.append(lead)
+
+    if store is not None:
+        leads = [l for l in leads if not store.is_seen(l.uid)]
+    leads = await attach_site_status(session, store, leads, concurrency=10)
+    return scanned, leads
+
+
+# =====================================================================
+# ПОТОК 9: БИРЖИ С ОТКРЫТЫМ API (RemoteOK / Arbeitnow / Jobicy) — без ключей
+# =====================================================================
+# Эти биржи отдают ВСЕ вакансии сразу одним JSON — сотни штук за запрос.
+
+OPEN_APIS = [
+    ("RemoteOK", "https://remoteok.com/api"),
+    ("Arbeitnow", "https://www.arbeitnow.com/api/job-board-api"),
+    ("Jobicy-design", "https://jobicy.com/api/v2/remote-jobs?count=50&industry=design"),
+    ("Jobicy-dev", "https://jobicy.com/api/v2/remote-jobs?count=50&industry=programming"),
+    ("Jobicy-marketing", "https://jobicy.com/api/v2/remote-jobs?count=50&industry=marketing"),
+    ("Jobicy-web", "https://jobicy.com/api/v2/remote-jobs?count=50&industry=web"),
+    ("Himalayas", "https://himalayas.app/jobs/api?limit=100"),
+    ("Rework", "https://arbeitnow.com/api/job-board-api?page=2"),
+]
+
+
+def _json_jobs(payload) -> List[dict]:
+    """Приводит ответ разных бирж к единому виду."""
+    out: List[dict] = []
+    if isinstance(payload, dict):
+        items = payload.get("jobs") or payload.get("data") or payload.get("results") or []
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        items = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        out.append({
+            "title": str(it.get("position") or it.get("title") or it.get("job_title") or ""),
+            "desc": str(it.get("description") or it.get("jobDescription") or it.get("excerpt") or ""),
+            "url": str(it.get("url") or it.get("job_url") or it.get("apply_url") or it.get("slug") or ""),
+            "company": str(it.get("company") or it.get("company_name") or it.get("companyName")
+                           or it.get("employer_name") or ""),
+            "date": str(it.get("date") or it.get("epoch") or it.get("created_at") or it.get("pubDate") or ""),
+        })
+    return out
+
+
+async def fetch_open_job_apis(
+    session: aiohttp.ClientSession, store: Optional["SeenStore"] = None
+) -> Tuple[int, List[LeadItem]]:
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
+    cutoff = datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)
+    leads: List[LeadItem] = []
+    scanned = 0
+
+    async def one(name: str, url: str) -> Tuple[str, List[dict]]:
+        try:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as r:
+                if r.status != 200:
+                    return name, []
+                return name, _json_jobs(await r.json(content_type=None))
+        except Exception:
+            return name, []
+
+    for name, jobs in await asyncio.gather(*(one(n, u) for n, u in OPEN_APIS)):
+        for job in jobs:
+            scanned += 1
+            title, desc, link = job["title"], job["desc"], job["url"]
+            if not title or not link:
+                continue
+            published = _parse_feed_date(job["date"])
+            if published and published < cutoff:
+                continue
+            is_match, fit, badges = evaluate_website_lead(
+                desc, title=title, is_english_source=True, min_score=MIN_BUY_INTENT_SCORE
+            )
+            if not is_match:
+                continue
+            lead = LeadItem(
+                uid=f"api:{name}:{hashlib.md5(link.encode()).hexdigest()[:16]}",
+                source=f"{name} ({job['company'][:28]})" if job["company"] else name,
+                title=title[:160],
+                body=(desc or title)[:900],
+                url=link,
+                contact=job["company"] or link,
+                badges=badges,
+                fit_percent=fit,
+                published=published,
+                fingerprint=lead_fingerprint(f"{title} {desc[:200]}"),
+            )
+            lead.site_urls = extract_site_urls(desc[:1500])
+            leads.append(lead)
+
+    if store is not None:
+        leads = [l for l in leads if not store.is_seen(l.uid)]
+    leads = await attach_site_status(session, store, leads, concurrency=10)
+    return scanned, leads
+
+
+# =====================================================================
+# ПОТОК 10: DISCORD (каналы #hiring) — нужен DISCORD_TOKEN в .env
+# ---------------------------------------------------------------------
+# Боты Discord не могут читать все серверы подряд: канал должен быть указан
+# в DISCORD_CHANNELS (ID каналов через запятую), а бот — добавлен на сервер.
+# =====================================================================
+
+DISCORD_API = "https://discord.com/api/v10/channels/{cid}/messages?limit={limit}"
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
+DISCORD_CHANNELS = [c.strip() for c in os.getenv("DISCORD_CHANNELS", "").split(",") if c.strip()]
+ENABLE_DISCORD = os.getenv("ENABLE_DISCORD", "false").lower() == "true"
+DISCORD_POLL_SECONDS = int(os.getenv("DISCORD_POLL_SECONDS", "300"))
+
+
+async def fetch_discord_hiring(
+    session: aiohttp.ClientSession, store: Optional["SeenStore"] = None
+) -> Tuple[int, List[LeadItem]]:
+    if not DISCORD_TOKEN or not DISCORD_CHANNELS:
+        return 0, []
+    headers = {"Authorization": f"Bot {DISCORD_TOKEN}", "User-Agent": "DiscordBot (leadfinder, 1.0)"}
+    cutoff = datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)
+    leads: List[LeadItem] = []
+    scanned = 0
+
+    # Discord банит за «долбёжку»: глобально 50 запросов/сек, но по каналу
+    # ~5 запросов/5 сек. Поэтому идём последовательно с паузой и уважаем
+    # Retry-After при 429 — иначе бота просто заблокируют.
+    pause = float(os.getenv("DISCORD_PAUSE_SECONDS", "0.35"))
+
+    async def one(cid: str) -> Tuple[str, List[dict]]:
+        for attempt in range(3):
+            try:
+                _limit = min(100, int(os.getenv("DISCORD_MESSAGES_PER_CHANNEL", "50")))
+                async with session.get(DISCORD_API.format(cid=cid, limit=_limit), headers=headers,
+                                       timeout=aiohttp.ClientTimeout(total=20)) as r:
+                    if r.status == 429:
+                        try:
+                            wait = float(((await r.json(content_type=None)).get("retry_after") or 2))
+                        except Exception:
+                            wait = 2.0
+                        log.warning("Discord просит подождать %.1f сек (лимит запросов)", wait)
+                        await asyncio.sleep(min(wait, 30))
+                        continue
+                    if r.status == 403:
+                        log.warning("Discord: нет доступа к каналу %s — проверь, что бот на сервере "
+                                    "и у него есть «Read Message History»", cid)
+                        return cid, []
+                    if r.status != 200:
+                        return cid, []
+                    data = await r.json(content_type=None)
+                    return cid, data if isinstance(data, list) else []
+            except Exception:
+                await asyncio.sleep(1.0 + attempt)
+        return cid, []
+
+    # последовательно, а не залпом: так 40-50 каналов проходят без бана
+    results = []
+    for c in DISCORD_CHANNELS:
+        results.append(await one(c))
+        await asyncio.sleep(pause)
+
+    for cid, msgs in results:
+        for m in msgs:
+            scanned += 1
+            text = str(m.get("content") or "").strip()
+            if len(text) < 40:
+                continue
+            published = None
+            if m.get("timestamp"):
+                try:
+                    published = datetime.fromisoformat(str(m["timestamp"]).replace("Z", "+00:00"))
+                except ValueError:
+                    published = None
+            if published and published < cutoff:
+                continue
+            is_match, fit, badges = evaluate_website_lead(
+                text, is_english_source=True, min_score=MIN_BUY_INTENT_SCORE
+            )
+            if not is_match:
+                continue
+            lead = LeadItem(
+                uid=f"discord:{cid}:{m.get('id')}",
+                source="Discord (#hiring)",
+                title=text.split("\n")[0][:120],
+                body=text[:900],
+                url=f"https://discord.com/channels/{m.get('guild_id', '@me')}/{cid}/{m.get('id')}",
+                contact=f"<@{m.get('author', {}).get('id')}>" if isinstance(m.get("author"), dict) else "Discord",
+                badges=badges,
+                fit_percent=fit,
+                published=published,
+                fingerprint=lead_fingerprint(text),
+            )
+            lead.site_urls = extract_site_urls(text)
+            leads.append(lead)
+
+    if store is not None:
+        leads = [l for l in leads if not store.is_seen(l.uid)]
+    leads = await attach_site_status(session, store, leads, concurrency=10)
+    return scanned, leads
+
+
+# =====================================================================
 # ПАМЯТЬ ПРОСМОТРЕННЫХ ЛИДОВ (SQLite)
 # =====================================================================
 
@@ -1506,7 +2040,7 @@ class SeenStore:
 
     # Версия логики: при её смене память прошлых находок сбрасывается один раз,
     # чтобы после обновления фильтра пришли заявки, которые раньше отсекались.
-    LOGIC_VERSION = "6"
+    LOGIC_VERSION = "12"
 
     def __init__(self, db_path: Path):
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -2058,6 +2592,8 @@ async def check_lead_site(
 def apply_site_check(lead: LeadItem, check: SiteCheck) -> LeadItem:
     """Переносит результат аудита сайта в карточку и корректирует приоритет."""
     lead.site_status = f"{check.label}: {check.reason}"
+    if check.status == "none" and lead.site_urls:
+        lead.site_status += f" (проверил: {', '.join(_host_of(u) for u in lead.site_urls[:3])})"
     # Ссылку на «их сайт» показываем только если это правда их сайт
     lead.site_url = check.url if (not check.needs_site or check.status in ("weak", "broken")) else ""
     if check.needs_site:
@@ -2133,6 +2669,43 @@ REDDIT_KEYWORD_QUERIES = [
     ("Entrepreneur", "web designer"), ("SaaS", "designer"), ("startups", "designer"),
     ("solana", "landing"), ("SolanaDev", "website"), ("Web3", "landing"),
     ("CryptoCurrency", "landing"), ("defi", "landing"), ("NFT", "landing"),
+    # шире по формулировкам
+    ("forhire", "website redesign"), ("forhire", "[hiring] designer"),
+    ("forhire", "landing page"), ("forhire", "developer needed"),
+    ("DesignJobs", "brand"), ("DesignJobs", "web"),
+    ("hiring", "designer"), ("hiring", "website"),
+    ("web_design", "looking for"), ("webdev", "need a website"),
+    ("startups", "website"), ("startups", "landing page"),
+    ("Entrepreneur", "landing page"), ("smallbusiness", "web designer"),
+    ("SaaS", "landing page"), ("indiehackers", "landing"),
+    ("memecoins", "website"), ("altcoin", "website"), ("SolanaMemeCoins", "website"),
+    ("cryptojobs", "designer"), ("DeFi_Jobs", "web"),
+    ("ecommerce", "shopify site"), ("Shopify", "developer needed"),
+    # ==== v3.0: массовое расширение поисков ====
+    ("forhire", "wordpress developer"), ("forhire", "elementor"),
+    ("forhire", "squarespace"), ("forhire", "wix"), ("forhire", "webflow developer"),
+    ("forhire", "framer developer"), ("forhire", "landing page design"),
+    ("forhire", "site redesign"), ("forhire", "ui designer"), ("forhire", "ux designer"),
+    ("DesignJobs", "landing page"), ("DesignJobs", "website redesign"),
+    ("DesignJobs", "wordpress"), ("DesignJobs", "web designer"),
+    ("hiring", "web designer"), ("hiring", "frontend"), ("hiring", "landing page"),
+    ("jobbit", "designer"), ("jobbit", "website"),
+    ("web_design", "hire designer"), ("web_design", "website needed"),
+    ("webdev", "hire"), ("webdev", "build a site"), ("webdev", "landing page"),
+    ("webdev", "wordpress site"), ("frontend", "hiring"), ("reactjs", "landing page"),
+    ("nextjs", "landing page"), ("Wordpress", "build my site"),
+    ("WordpressHelp", "hire"), ("shopify", "store setup"),
+    ("Entrepreneur", "need a website"), ("Entrepreneur", "web developer"),
+    ("startups", "need a website"), ("startups", "website builder"),
+    ("SaaS", "marketing site"), ("indiehackers", "website"),
+    ("smallbusiness", "website help"), ("smallbusiness", "web design"),
+    ("solana", "site"), ("SolanaDev", "landing"), ("Web3", "web design"),
+    ("CryptoMoonShots", "landing"), ("memecoins", "landing page"),
+    ("NFT", "web designer"), ("defi", "web design"),
+    ("cryptojobs", "web"), ("DeFi_Jobs", "designer"),
+    ("freelance", "web design"), ("freelance", "framer"),
+    ("freelance_forhire", "website"), ("slavelabour", "design"),
+    ("HireADesigner", "website"), ("web_design", "portfolio site"),
 ]
 
 # В этих сабреддитах пост уже по определению «ищу исполнителя»
@@ -2165,6 +2738,13 @@ REDDIT_JUNK_TITLE = re.compile(
 # Комиссия/процент от продаж — это не заказ на сайт, а вербовка продавцов.
 # «Ищем партнёров в команду», «расширяем сеть подрядчиков» — это набор
 # сотрудников, а не заказчику нужен сайт.
+# Вакансия в штат («HS Hiring a Product Designer», «New Role:») — не заказ сайта.
+HIRING_ROLE_RE = re.compile(
+    r"\b(?:new\s+role|is\s+hiring|we(?:'re|\s+are)\s+hiring|now\s+hiring|job\s+opening|"
+    r"apply\s+(?:now|here)|full[- ]time|part[- ]time|salary|equity|benefits|responsibilities)\b",
+    re.I,
+)
+
 TEAM_RECRUIT_RE = re.compile(
     r"long[- ]term\s+development\s+partners?|expand\s+our\s+network|"
     r"join\s+(?:our|the)\s+team|looking\s+for\s+(?:partners|teammates|co-?founders)|"
@@ -2207,7 +2787,7 @@ def reddit_post_is_wanted(title: str, selftext: str, subreddit: str) -> bool:
 async def fetch_reddit_arcticshift(
     session: aiohttp.ClientSession, store: Optional["SeenStore"] = None
 ) -> Tuple[int, List[LeadItem]]:
-    sem = asyncio.Semaphore(6)
+    sem = asyncio.Semaphore(int(os.getenv("REDDIT_CONCURRENCY", "20")))
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)).timestamp()
     after_ts = int(cutoff_ts)
@@ -2216,7 +2796,11 @@ async def fetch_reddit_arcticshift(
         f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&after={after_ts}&limit=50&sort=desc"
         for sub in REDDIT_SUBREDDITS
     ]
-    for sub, kw in REDDIT_KEYWORD_QUERIES:
+    # Лимит на число ключевых запросов за цикл (0 = все). Держим высоким:
+    # каждый запрос дешёвый, а покрытие растёт кратно.
+    _kw_limit = int(os.getenv("REDDIT_MAX_KEYWORD_QUERIES", "0"))
+    _kw_list = REDDIT_KEYWORD_QUERIES if _kw_limit <= 0 else REDDIT_KEYWORD_QUERIES[:_kw_limit]
+    for sub, kw in _kw_list:
         urls.append(
             "https://arctic-shift.photon-reddit.com/api/posts/search?"
             f"subreddit={sub}&after={after_ts}&query={urllib.parse.quote(kw)}&limit=50&sort=desc"
@@ -2303,6 +2887,10 @@ async def fetch_reddit_arcticshift(
             lead.site_urls = extract_site_urls(selftext)
             leads.append(lead)
 
+    # Уже присыланные лиды не аудируем повторно — на это уходили десятки секунд
+    # каждый цикл, и источник выглядел «мёртвым», хотя просто тратил время.
+    if store is not None:
+        leads = [l for l in leads if not store.is_seen(l.uid)]
     leads = await attach_site_status(session, store, leads)
     return scanned, leads
 
@@ -2467,13 +3055,24 @@ async def fetch_crypto_projects_without_website(
                     slug = str(p.get("slug") or p.get("name") or "").lower().replace(" ", "-")
                     tvl = float(p.get("tvl") or 0)
                     cat = str(p.get("category") or "Web3")
+                    # DefiLlama может отдать сайт как url, website или в url-списке
+                    _sites: List[str] = []
+                    for _k in ("url", "website", "site"):
+                        _v = str(p.get(_k) or "").strip()
+                        if _v:
+                            _sites.append(_v)
+                    for _v in (p.get("urls") or p.get("websites") or []):
+                        if isinstance(_v, dict):
+                            _v = _v.get("url") or _v.get("website") or ""
+                        if isinstance(_v, str) and _v.strip():
+                            _sites.append(_v.strip())
+                    _sites = list(dict.fromkeys([u for u in _sites if u and "." in u]))
                     candidates[f"defillama:{slug}"] = {
                         "uid": f"defillama:{slug}",
                         "source": f"DefiLlama ({cat})",
                         "name": str(p.get("name") or ""),
-                        "website": str(p.get("url") or "").strip(),
-                        "website_list": [u for u in [str(p.get("url") or "").strip(),
-                                                     str(p.get(" website") or "").strip()] if u],
+                        "website": _sites[0] if _sites else "",
+                        "website_list": _sites,
                         "socials": [f"https://x.com/{tw}"],
                         "url": f"https://defillama.com/protocol/{slug}",
                         "ca": "",
@@ -2836,6 +3435,8 @@ async def fetch_web3_freelance_boards(
     except Exception:
         pass
 
+    if store is not None:
+        leads = [l for l in leads if not store.is_seen(l.uid)]
     leads = await attach_site_status(session, store, leads, concurrency=8)
     return scanned, leads
 
@@ -2850,6 +3451,11 @@ SOURCE_NAMES = {
     "tg": "Фриланс-ТГ",
     "boards": "Крипто-биржи (LaborX + Superteam)",
     "hn": "Hacker News (SEEKING FREELANCER)",
+    "feeds": "Фриланс-биржи (RSS: Freelancer/PPH/WWR)",
+    "se": "StackExchange (Webmasters/Freelancing)",
+    "gh": "GitHub Issues (hiring)",
+    "apis": "Открытые API бирж (RemoteOK/Arbeitnow/Jobicy)",
+    "discord": "Discord (#hiring)",
 }
 
 
@@ -2885,6 +3491,7 @@ async def dispatch_leads(
                 store.mark_seen(lead.uid)
                 continue
             lead = apply_site_check(lead, check)
+            lead.site_urls = urls
         # Один и тот же заказ в разных каналах / перепост
         fp = lead.fingerprint or lead_fingerprint(f"{lead.title} {lead.body}")
         lead.fingerprint = fp
@@ -2936,6 +3543,16 @@ async def run_source(session, store, key: str) -> Tuple[int, List[LeadItem]]:
         return await fetch_web3_freelance_boards(session, store)
     if key == "hn":
         return await fetch_hackernews_freelancer(session, store)
+    if key == "feeds":
+        return await fetch_freelance_feeds(session, store)
+    if key == "se":
+        return await fetch_stackexchange(session, store)
+    if key == "gh":
+        return await fetch_github_hiring(session, store)
+    if key == "apis":
+        return await fetch_open_job_apis(session, store)
+    if key == "discord":
+        return await fetch_discord_hiring(session, store)
     return 0, []
 
 
@@ -2951,6 +3568,16 @@ def enabled_sources() -> List[str]:
         out.append("boards")
     if ENABLE_HN:
         out.append("hn")
+    if ENABLE_FEEDS:
+        out.append("feeds")
+    if ENABLE_SE:
+        out.append("se")
+    if ENABLE_GH:
+        out.append("gh")
+    if ENABLE_OPEN_APIS:
+        out.append("apis")
+    if ENABLE_DISCORD and DISCORD_TOKEN and DISCORD_CHANNELS:
+        out.append("discord")
     return out
 
 
@@ -2961,6 +3588,11 @@ async def poll_loop(session: aiohttp.ClientSession, store: SeenStore, key: str) 
         "tg": TG_WEB_POLL_SECONDS,
         "boards": WEB3_BOARDS_POLL_SECONDS,
         "hn": HN_POLL_SECONDS,
+        "feeds": FEEDS_POLL_SECONDS,
+        "se": SE_POLL_SECONDS,
+        "gh": GH_POLL_SECONDS,
+        "apis": OPEN_APIS_POLL_SECONDS,
+        "discord": DISCORD_POLL_SECONDS,
     }
     while True:
         t0 = time.perf_counter()
@@ -3020,6 +3652,12 @@ FILTER_CASES: List[Tuple[str, bool]] = [
     ("Мне нужен сайт для онлайн-школы, бюджет 50000 руб", True),
     ("Требуется сайт под ключ, пишите в ТГ", True),
     ("Looking for someone to build a landing page for my DeFi project, paying in USDT", True),
+    # ===== v2.8: вакансия в штат — не заказ сайта =====
+    ("New Role: Hazel - Hazel (YC W24) Is Hiring a Product Designer", False),
+    # ===== v2.7: реальные формулировки, которые раньше терялись =====
+    ("Anyone available to redesign our DeFi dashboard?", True),
+    ("Bounty: build a landing page for our token launch", True),
+    ("Our site is outdated, looking to revamp the whole thing", True),
     ("Need a website for my memecoin, dm me", True),
     ("Hi! I need a landing page for my token presale. Telegram only", True),
     ("Need a web designer for a SaaS landing page, pay in crypto", True),
@@ -3061,6 +3699,17 @@ FILTER_CASES: List[Tuple[str, bool]] = [
     # реальный дизайн сайта по-прежнему проходит
     ("Нужен лендинг для SaaS, бюджет обсуждаем, без созвонов только текст", True),
     ("Need a modern landing page redesign for my SaaS website, pay in USDT", True),
+    # ===== v2.6 (по скрину): «ищу ПРИЛОЖЕНИЕ», а не исполнителя сайта =====
+    ("Looking for an Android app to manage my Docker containers. Can you ppl suggest any "
+     "Android apps that can connect to either one and give me a better UI?", False),
+    ("Can someone suggest a good crypto wallet app? I hate the web UIs", False),
+    ("Looking for someone to build a landing page for my DeFi project, paying in USDT", True),
+    # ===== v2.8: вакансия в штат — не заказ сайта =====
+    ("New Role: Hazel - Hazel (YC W24) Is Hiring a Product Designer", False),
+    # ===== v2.7: реальные формулировки, которые раньше терялись =====
+    ("Anyone available to redesign our DeFi dashboard?", True),
+    ("Bounty: build a landing page for our token launch", True),
+    ("Our site is outdated, looking to revamp the whole thing", True),
     # ===== v2.5 (по логу): набор в команду/партнёры — не заказ сайта =====
     ("Looking for Long-Term Development Partners (US / EU). We're currently building a promising SaaS "
      "product and looking to expand our network by connecting with reliable, motivated professionals", False),
@@ -3205,6 +3854,39 @@ def run_offline_selftest() -> int:
         if hole:
             fails += 1
         print(f"[{'OK  ' if not hole else 'FAIL'}] {_rx_name}: не совпадает с пустой строкой")
+
+    print("\n--- Разбор бирж и RSS (без сети) ---")
+    _feeds_check = [
+        ("RSS 2.0", """<rss><channel><item><title>Need a landing page</title>
+<description>Looking for a designer, pay USDT</description><link>https://x.com/j/1</link>
+<pubDate>Mon, 25 Nov 2026 10:00:00 +0000</pubDate></item></channel></rss>""",
+         "https://x.com/j/1"),
+        ("Atom", """<feed><entry><title>Framer designer</title><summary>Need website</summary>
+<link href="https://x.com/j/2"/><updated>2026-11-25T09:00:00Z</updated></entry></feed>""",
+         "https://x.com/j/2"),
+    ]
+    for _name, _xml, _want in _feeds_check:
+        _items = _rss_items(_xml)
+        _got = _items[0]["link"] if _items else ""
+        if _got != _want:
+            fails += 1
+        print(f"[{'OK  ' if _got == _want else 'FAIL'}] {_name}: ссылка разобрана")
+    _json_cases = [
+        ("RemoteOK", [{"position": "Web Designer", "url": "https://r.com/1"}], "Web Designer"),
+        ("Arbeitnow", {"data": [{"title": "Framer dev", "url": "https://a.com/1"}]}, "Framer dev"),
+        ("Jobicy", {"jobs": [{"job_title": "Webflow designer", "job_url": "https://j.com/1"}]},
+         "Webflow designer"),
+    ]
+    for _name, _payload, _want in _json_cases:
+        _jobs = _json_jobs(_payload)
+        _got = _jobs[0]["title"] if _jobs else ""
+        if _got != _want:
+            fails += 1
+        print(f"[{'OK  ' if _got == _want else 'FAIL'}] {_name}: заголовок разобран")
+    _epoch = _parse_feed_date("1790000000")
+    if not _epoch:
+        fails += 1
+    print(f"[{'OK  ' if _epoch else 'FAIL'}] unix-дата разобрана")
 
     print("\n--- Reddit: только заказы, без трепа ---")
     reddit_cases = [
