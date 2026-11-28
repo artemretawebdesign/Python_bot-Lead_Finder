@@ -1950,18 +1950,135 @@ async def fetch_open_job_apis(
 # =====================================================================
 
 DISCORD_API = "https://discord.com/api/v10/channels/{cid}/messages?limit={limit}"
+DISCORD_GUILDS_API = "https://discord.com/api/v10/users/@me/guilds"
+DISCORD_GUILD_CHANNELS_API = "https://discord.com/api/v10/guilds/{gid}/channels"
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 DISCORD_CHANNELS = [c.strip() for c in os.getenv("DISCORD_CHANNELS", "").split(",") if c.strip()]
 ENABLE_DISCORD = os.getenv("ENABLE_DISCORD", "false").lower() == "true"
 DISCORD_POLL_SECONDS = int(os.getenv("DISCORD_POLL_SECONDS", "300"))
 
+# АВТОПОИСК КАНАЛОВ: вместо ручного копирования ID бот проходит по всем серверам,
+# куда его добавили, и сам берёт каналы с «заказными» названиями.
+AUTO_DISCORD_CHANNELS = os.getenv("DISCORD_AUTO_CHANNELS", "true").lower() == "true"
+# Слова в названии канала — по ним канал считается «там ищут исполнителей».
+DISCORD_CHANNEL_NAME_HINTS = [
+    "hiring", "hire", "job", "jobs", "gig", "gigs", "work", "freelance",
+    "for-hire", "forhire", "looking-for", "looking_for", "lf-work",
+    "web-design", "webdesign", "web-design", "design-jobs", "designjob",
+    "dev-jobs", "developer", "developers", "webdev", "frontend",
+    "paid", "bounty", "commission", "marketplace", "services",
+    "startup", "startups", "founder", "founders", "build", "projects",
+    "web3", "crypto-jobs", "nft", "defi", "solana", "collab",
+    "talent", "recruit", "vacancy", "vacancies", "заказ", "вакансии",
+]
+# Каналы, которые точно не заказы — исполнители, флуд, объявления сервера.
+DISCORD_CHANNEL_NAME_STOP = [
+    "look-for-work", "looking-for-work", "lfg", "portfolio", "showcase",
+    "self-promo", "selfpromo", "promo", "advertise", "advertisement",
+    "intro", "introductions", "rules", "announcements", "news", "general",
+    "off-topic", "offtopic", "memes", "chat", "welcome", "verify", "roles",
+    "support", "help", "feedback", "bug", "mod", "admin",
+]
+
+
+def discord_channel_is_wanted(name: str) -> bool:
+    """Канал с таким названием стоит читать? «#looking-for-work» — нет, «#hiring» — да."""
+    n = (name or "").lower().replace("_", "-").strip()
+    if not n:
+        return False
+    # стоп-слова важнее: «#design-portfolio» не заказы, хотя внутри есть «design»
+    for bad in DISCORD_CHANNEL_NAME_STOP:
+        if bad in n:
+            return False
+    return any(h in n for h in DISCORD_CHANNEL_NAME_HINTS)
+
+
+async def discover_discord_channels(
+    session: aiohttp.ClientSession, headers: dict
+) -> List[str]:
+    """Сам находит каналы на всех серверах, где бот уже стоит.
+
+    Ручное копирование ID — самая частая причина «Discord не работает».
+    Тут бот сам спросит список серверов и их каналов, а мы отберём те,
+    где по названию ищут исполнителей.
+    """
+    found: List[str] = []
+    try:
+        async with session.get(DISCORD_GUILDS_API, headers=headers,
+                               timeout=aiohttp.ClientTimeout(total=20)) as r:
+            if r.status == 401:
+                log.warning("Discord: токен неверный (401) — проверь DISCORD_TOKEN в discord.env")
+                return []
+            if r.status != 200:
+                log.warning("Discord: не смог получить список серверов (%s)", r.status)
+                return []
+            guilds = await r.json(content_type=None)
+    except Exception as e:
+        log.warning("Discord: сеть недоступна (%s)", e)
+        return []
+
+    if not isinstance(guilds, list):
+        return []
+
+    log.info("Discord: бот на %d серверах — ищу каналы с заказами", len(guilds))
+    for g in guilds:
+        gid = str(g.get("id") or "")
+        gname = str(g.get("name") or "?")
+        if not gid:
+            continue
+        try:
+            await asyncio.sleep(0.25)
+            async with session.get(DISCORD_GUILD_CHANNELS_API.format(gid=gid), headers=headers,
+                                   timeout=aiohttp.ClientTimeout(total=20)) as r:
+                if r.status == 403:
+                    log.info("Discord: сервер «%s» — боту не дали доступ к каналам", gname)
+                    continue
+                if r.status != 200:
+                    continue
+                chans = await r.json(content_type=None)
+        except Exception:
+            continue
+        if not isinstance(chans, list):
+            continue
+        picked = 0
+        for ch in chans:
+            # 0 = текстовый канал; форумы (15) и объявления (5) тоже читаемы
+            if ch.get("type") not in (0, 5, 15):
+                continue
+            if not discord_channel_is_wanted(str(ch.get("name") or "")):
+                continue
+            cid = str(ch.get("id") or "")
+            if cid and cid not in found:
+                found.append(cid)
+                picked += 1
+        if picked:
+            log.info("Discord: «%s» → %d подходящих каналов", gname, picked)
+    return found
+
 
 async def fetch_discord_hiring(
     session: aiohttp.ClientSession, store: Optional["SeenStore"] = None
 ) -> Tuple[int, List[LeadItem]]:
-    if not DISCORD_TOKEN or not DISCORD_CHANNELS:
+    if not DISCORD_TOKEN:
         return 0, []
-    headers = {"Authorization": f"Bot {DISCORD_TOKEN}", "User-Agent": "DiscordBot (leadfinder, 1.0)"}
+    headers_auth = {"Authorization": f"Bot {DISCORD_TOKEN}",
+                    "User-Agent": "DiscordBot (leadfinder, 1.0)"}
+
+    # Список каналов: введённые руками + найденные автоматически.
+    channels = list(DISCORD_CHANNELS)
+    if AUTO_DISCORD_CHANNELS:
+        auto = await discover_discord_channels(session, headers_auth)
+        for cid in auto:
+            if cid not in channels:
+                channels.append(cid)
+        if auto:
+            log.info("Discord: всего опрашиваю %d каналов (%d введено руками, %d найдено само)",
+                     len(channels), len(DISCORD_CHANNELS), len(auto))
+    if not channels:
+        log.info("Discord: ни одного канала не найдено. Добавь бота на сервер "
+                 "или впиши ID каналов в DISCORD_CHANNELS")
+        return 0, []
+    headers = headers_auth
     cutoff = datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)
     leads: List[LeadItem] = []
     scanned = 0
@@ -1999,7 +2116,7 @@ async def fetch_discord_hiring(
 
     # последовательно, а не залпом: так 40-50 каналов проходят без бана
     results = []
-    for c in DISCORD_CHANNELS:
+    for c in channels:
         results.append(await one(c))
         await asyncio.sleep(pause)
 
@@ -2074,7 +2191,7 @@ class SeenStore:
 
     # Версия логики: при её смене память прошлых находок сбрасывается один раз,
     # чтобы после обновления фильтра пришли заявки, которые раньше отсекались.
-    LOGIC_VERSION = "13"
+    LOGIC_VERSION = "14"
 
     def __init__(self, db_path: Path):
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -3649,7 +3766,7 @@ def enabled_sources() -> List[str]:
         out.append("gh")
     if ENABLE_OPEN_APIS:
         out.append("apis")
-    if ENABLE_DISCORD and DISCORD_TOKEN and DISCORD_CHANNELS:
+    if ENABLE_DISCORD and DISCORD_TOKEN and (DISCORD_CHANNELS or AUTO_DISCORD_CHANNELS):
         out.append("discord")
     return out
 
@@ -3824,6 +3941,21 @@ def run_offline_selftest() -> int:
         if ok != expected:
             fails += 1
         print(f"[{mark}] {'PASS' if ok else 'skip'} {fit:>3}% | {text[:72]}")
+
+    print("\n--- Discord: какие каналы читать ---")
+    ch_cases = [
+        ("hiring", True), ("job-board", True), ("web-design-jobs", True),
+        ("paid-gigs", True), ("for-hire", True), ("freelance", True),
+        ("looking-for-work", False), ("portfolio-showcase", False),
+        ("self-promo", False), ("general", False), ("announcements", False),
+        ("design-portfolio", False), ("lfg", False), ("memes", False),
+    ]
+    for name, expected in ch_cases:
+        got = discord_channel_is_wanted(name)
+        mark = "OK  " if got == expected else "FAIL"
+        if got != expected:
+            fails += 1
+        print(f"[{mark}] #{name:<22} -> {'читаем' if got else 'пропуск'}")
 
     print("\n--- Разбор ссылок на сайт ---")
     url_cases = [
