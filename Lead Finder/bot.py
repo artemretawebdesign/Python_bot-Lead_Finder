@@ -573,7 +573,25 @@ WEBSITE_NEED_PATTERNS = [
     r"лендинг|лэндинг|лендос|одностраничн\w+|посадочн\w+\s+страниц",
     r"landing\s*page|\blanding\b",
     r"\bсайт\w*|\bвеб[-\s]?сайт\w*",
-    r"\bwebsite\b|\bweb\s*site\b|\bwebpage\b|\bweb\s+page\b",
+    r"\bwebsite\b|\bweb\s*site\b|\bwebpage\b|\bweb\s+page\b|\bsite\b",
+    # ==== v3.2: формулировки, которые раньше терялись ====
+    # «one page site», «5-page website», «single page»
+    r"\b(?:one|1|single|multi)[\s-]?pages?\s*(?:site|website|web|landing|page|store|shop)\b|\b\d+[\s-]?pages?\s+(?:site|website)\b",
+    # «coming soon page», «waitlist page», «splash page», «presale page»
+    r"\b(?:coming\s*soon|waitlist|wait\s*list|splash|presale|pre-?sale|launch)\s*page\b",
+    # «online store», «web store», «storefront»
+    r"\bonline\s+(?:store|shop)\b|\bweb\s*store\b|\bstorefront\b|\bonline\s+shop\b",
+    # «my business has no site», «need a site up»
+    r"\bno\s+(?:website|site|web\s*presence)\b|\bget\s+(?:a\s+)?(?:website|site)\b",
+    # шаблонные CMS-заказы без слова «сайт»
+    r"\bwordpress\b|\belementor\b|\bsquarespace\b|\bwix\b|\bjoomla\b|\btilda\b",
+    # «store setup», «shopify store», «storefront redesign»
+    r"\bstore\s+(?:setup|design|build|redesign)\b|\bshopify\b.*\bstore\b|\bstore\b.*\bshopify\b",
+    # «app launch page», «product page», «sales page», «funnel page»
+    r"\b(?:sales|product|promo|offer|funnel|launch|teaser)\s+page\b",
+    # «web presence», «online presence», «digital presence»
+    r"\b(?:web|online|digital)\s+presence\b",
+    # голое «страница» в контексте заказа ловится ниже через BUY_INTENT, тут — «page for»
     r"\bредизайн\w*|\bredesign\b|\brevamp\b|\brebrand\b|ребе\w*ндинг",
     r"\bверстк\w+|\bсверста\w+",
     r"\bui[/\s-]?ux\b|\bux[/\s-]?ui\b",
@@ -614,6 +632,22 @@ BUY_INTENT_PATTERNS = [
     r"бюджет|готов\w*\s+оплат|предоплат|оплачу|сколько\s+стоит|прайс|цен[аы]\s+за",
     # ВАЖНО: «looking for» без объекта ловил «Looking for an Android app to manage
     # my Docker containers» — то есть ищущего ПРИЛОЖЕНИЕ, а не сайт. Требуем объект.
+    # ==== v3.2: короткие формулировки заказа ====
+    # «Need a one page site», «Need a 1-page site», «want a coming soon page»
+    r"\bneed\s+(?:a|an|\d+)\s+(?:\w+[-\s]){0,3}(?:page|site|website|store|shop|landing)\b",
+    r"\bwant\s+(?:a|an|to\s+get|to\s+build|to\s+launch)\b.*\b(?:page|site|website|store|shop)\b",
+    r"\b(?:setup|set\s+up|build|design|make|create|launch)\s+(?:needed|required|wanted)\b",
+    r"\bneeded\s*[,.!]|\bhelp\s+(?:needed|wanted|required)\b",
+    r"\bquick\s+(?:job|gig|task|turnaround)\b|\bsmall\s+(?:job|gig|project)\b",
+    # «no website yet, want to get one» — сайт уже упомянут выше, тут нужен сам заказ
+    r"\b(?:want|need|would\s+like)\s+(?:to\s+get\s+)?one\b|\bget\s+one\s+(?:made|built|done)\b",
+    r"\bno\s+(?:website|site|web\s+presence)\s+(?:yet|at\s+all)?\b",
+    r"\bi\s+(?:need|want|would\s+like)\s+(?:a|an|\d+|someone|somebody)\b",
+    r"\bcan\s+(?:anyone|someone|somebody|you)\s+(?:build|design|make|create|do)\b",
+    # «Anyone can build…», «anyone who can design», «someone able to…»
+    r"\b(?:anyone|anybody|someone|somebody)\s+(?:can|who\s+can|able\s+to|knows?\s+how)\b",
+    # «Website designer needed», «developer wanted», «agency required»
+    r"\b(?:designer|developer|dev|freelancer|agency|studio|expert)\s+(?:needed|wanted|required|sought)\b",
     r"\bhiring\b|\bneed\s+someone\b|\bwho\s+can\s+(?:build|design|make)\b|"
     r"\blooking\s+for\s+(?:someone|somebody|a\s+(?:web|website|landing|framer|webflow)\s*(?:designer|developer|guy|person)?)\b|"
     r"\blooking\s+for\s+(?:a|an|someone)\s+\w*\s*to\s+(?:build|design|redesign|create|make)\b",
@@ -2040,7 +2074,7 @@ class SeenStore:
 
     # Версия логики: при её смене память прошлых находок сбрасывается один раз,
     # чтобы после обновления фильтра пришли заявки, которые раньше отсекались.
-    LOGIC_VERSION = "12"
+    LOGIC_VERSION = "13"
 
     def __init__(self, db_path: Path):
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -2706,6 +2740,45 @@ REDDIT_KEYWORD_QUERIES = [
     ("freelance", "web design"), ("freelance", "framer"),
     ("freelance_forhire", "website"), ("slavelabour", "design"),
     ("HireADesigner", "website"), ("web_design", "portfolio site"),
+    # ==== v3.2: теги по фразам, как реально пишут заказчики ====
+    # прямые просьбы (самые конверсионные)
+    ("forhire", "need a website built"), ("forhire", "one page site"),
+    ("forhire", "single page"), ("forhire", "coming soon page"),
+    ("forhire", "waitlist page"), ("forhire", "sales page"),
+    ("forhire", "online store"), ("forhire", "store setup"),
+    ("forhire", "site build"), ("forhire", "build my site"),
+    ("forhire", "my business needs a website"), ("forhire", "no website"),
+    # CMS-платформы: заказчик называет платформу, а не «сайт»
+    ("forhire", "ghost"), ("forhire", "webstudio"), ("forhire", "gutenberg"),
+    ("forhire", "divi"), ("forhire", "breakdance"), ("forhire", "bricks builder"),
+    ("DesignJobs", "framer developer"), ("DesignJobs", "webflow developer"),
+    ("DesignJobs", "squarespace"), ("DesignJobs", "wix"), ("DesignJobs", "shopify"),
+    ("DesignJobs", "landing page design"), ("DesignJobs", "conversion"),
+    # малый бизнес: там чаще всего «нет сайта» и есть деньги
+    ("smallbusiness", "need website"), ("smallbusiness", "website builder"),
+    ("smallbusiness", "get a website"), ("smallbusiness", "no website"),
+    ("smallbusiness", "website cost"), ("smallbusiness", "redesign website"),
+    ("Entrepreneur", "website for my business"), ("Entrepreneur", "need website"),
+    ("Entrepreneur", "build website"), ("Entrepreneur", "website cost"),
+    ("startups", "marketing site"), ("startups", "website for"),
+    ("startups", "landing page design"), ("SaaS", "marketing website"),
+    ("SaaS", "product page"), ("indiehackers", "landing page"),
+    ("indiehackers", "waitlist"), ("SideProject", "landing"),
+    # магазины/локальный бизнес
+    ("ecommerce", "store setup"), ("ecommerce", "shopify developer"),
+    ("ecommerce", "website redesign"), ("Shopify", "store design"),
+    ("Shopify", "theme customization"), ("restaurateur", "website"),
+    ("BarOwners", "website"), ("smallbusinessowner", "website"),
+    # не-сайтовые, но заказываемые как сайт
+    ("forhire", "webflow to framer"), ("forhire", "tilda"),
+    ("forhire", "carrd"), ("forhire", "notion site"),
+    ("web_design", "one page"), ("web_design", "coming soon"),
+    # крипто: пресейл-страницы, дэпп-лендинги
+    ("solana", "presale page"), ("CryptoMoonShots", "presale page"),
+    ("memecoins", "website dev"), ("Web3", "dapp landing"),
+    ("SolanaDev", "landing page"), ("defi", "website dev"),
+    # немецкий/европейский рынок заказов (бюджеты выше)
+    ("web_design", "germany"), ("forhire", "europe"),
 ]
 
 # В этих сабреддитах пост уже по определению «ищу исполнителя»
@@ -3642,6 +3715,21 @@ async def run_self_test() -> None:
 # ОФЛАЙН-ТЕСТЫ (без сети): фильтр + разбор ссылок на сайт
 # ---------------------------------------------------------------------
 FILTER_CASES: List[Tuple[str, bool]] = [
+    # --- v3.2: короткие формулировки заказа (раньше терялись) ---
+    ("Need a one page site for my barbershop", True),
+    ("My business has no website yet, want to get one", True),
+    ("Website designer needed for my coffee shop", True),
+    ("Anyone can build a simple 5 page website?", True),
+    ("Shopify store setup needed, hiring", True),
+    ("Want a coming soon page for my app launch", True),
+    ("Need a waitlist page designed in Framer", True),
+    ("Need a 1-page site, quick job, paying", True),
+    ("Developer wanted for Shopify store", True),
+    # --- v3.2: это НЕ заказ сайта, не должно проходить ---
+    ("Need a one page resume template", False),
+    ("What's the best website builder?", False),
+    ("Anyone here using Next.js 15?", False),
+    ("How much should I charge for a website?", False),
     # --- ДОЛЖНО ПРОЙТИ (раньше это терялось) ---
     ("Нужен лендинг под ключ для Web3 проекта, оплата в USDT, только переписка", True),
     ("Здравствуйте! Ищу дизайнера для создания сайта студии. Пишите в личку @user", True),
