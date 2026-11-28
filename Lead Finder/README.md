@@ -93,6 +93,11 @@ python bot.py --reset        # очистить всю память находо
 * **Telegram** — фриланс-каналы через `t.me/s/` (без аккаунта и без риска бана).
 * **Крипто-биржи** — LaborX (USDT) и Superteam Earn (USDC).
 * **Hacker News** — комментарии `SEEKING FREELANCER` через Algolia API (`ENABLE_HN=true`): англоязычные заказы, часто с бюджетом.
+* **GitHub Issues** — поиск `hiring` / `looking for` / `paid` по публичному API (`ENABLE_GH=true`). Вакансии в штат отсеиваются.
+* **Фриланс-биржи по RSS** (`ENABLE_FEEDS=true`): Freelancer.com, PeoplePerHour, We Work Remotely, Remotive, Jobspresso, Freelance.ru, FL.ru, Kwork, Weblancer, FreelanceHunt, Upwork, Guru, DesignCrowd.
+* **Биржи с открытым API** (`ENABLE_OPEN_APIS=true`): RemoteOK, Arbeitnow, Jobicy — один запрос отдаёт сотни вакансий сразу.
+* **StackExchange** (`ENABLE_SE=true`): Webmasters + Freelancing.
+* **Discord #hiring** — опционально (`ENABLE_DISCORD=true` + `DISCORD_TOKEN` + `DISCORD_CHANNELS` с ID каналов). Бот Discord не читает серверы сам: его нужно добавить на сервер и указать ID канала.
 
 ## Если приходит мало заявок
 
