@@ -1915,7 +1915,7 @@ async def fetch_open_job_apis(
 # в DISCORD_CHANNELS (ID каналов через запятую), а бот — добавлен на сервер.
 # =====================================================================
 
-DISCORD_API = "https://discord.com/api/v10/channels/{cid}/messages?limit=50"
+DISCORD_API = "https://discord.com/api/v10/channels/{cid}/messages?limit={limit}"
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 DISCORD_CHANNELS = [c.strip() for c in os.getenv("DISCORD_CHANNELS", "").split(",") if c.strip()]
 ENABLE_DISCORD = os.getenv("ENABLE_DISCORD", "false").lower() == "true"
@@ -1932,18 +1932,44 @@ async def fetch_discord_hiring(
     leads: List[LeadItem] = []
     scanned = 0
 
-    async def one(cid: str) -> Tuple[str, List[dict]]:
-        try:
-            async with session.get(DISCORD_API.format(cid=cid), headers=headers,
-                                   timeout=aiohttp.ClientTimeout(total=20)) as r:
-                if r.status != 200:
-                    return cid, []
-                data = await r.json(content_type=None)
-                return cid, data if isinstance(data, list) else []
-        except Exception:
-            return cid, []
+    # Discord банит за «долбёжку»: глобально 50 запросов/сек, но по каналу
+    # ~5 запросов/5 сек. Поэтому идём последовательно с паузой и уважаем
+    # Retry-After при 429 — иначе бота просто заблокируют.
+    pause = float(os.getenv("DISCORD_PAUSE_SECONDS", "0.35"))
 
-    for cid, msgs in await asyncio.gather(*(one(c) for c in DISCORD_CHANNELS)):
+    async def one(cid: str) -> Tuple[str, List[dict]]:
+        for attempt in range(3):
+            try:
+                _limit = min(100, int(os.getenv("DISCORD_MESSAGES_PER_CHANNEL", "50")))
+                async with session.get(DISCORD_API.format(cid=cid, limit=_limit), headers=headers,
+                                       timeout=aiohttp.ClientTimeout(total=20)) as r:
+                    if r.status == 429:
+                        try:
+                            wait = float(((await r.json(content_type=None)).get("retry_after") or 2))
+                        except Exception:
+                            wait = 2.0
+                        log.warning("Discord просит подождать %.1f сек (лимит запросов)", wait)
+                        await asyncio.sleep(min(wait, 30))
+                        continue
+                    if r.status == 403:
+                        log.warning("Discord: нет доступа к каналу %s — проверь, что бот на сервере "
+                                    "и у него есть «Read Message History»", cid)
+                        return cid, []
+                    if r.status != 200:
+                        return cid, []
+                    data = await r.json(content_type=None)
+                    return cid, data if isinstance(data, list) else []
+            except Exception:
+                await asyncio.sleep(1.0 + attempt)
+        return cid, []
+
+    # последовательно, а не залпом: так 40-50 каналов проходят без бана
+    results = []
+    for c in DISCORD_CHANNELS:
+        results.append(await one(c))
+        await asyncio.sleep(pause)
+
+    for cid, msgs in results:
         for m in msgs:
             scanned += 1
             text = str(m.get("content") or "").strip()
@@ -2014,7 +2040,7 @@ class SeenStore:
 
     # Версия логики: при её смене память прошлых находок сбрасывается один раз,
     # чтобы после обновления фильтра пришли заявки, которые раньше отсекались.
-    LOGIC_VERSION = "11"
+    LOGIC_VERSION = "12"
 
     def __init__(self, db_path: Path):
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
