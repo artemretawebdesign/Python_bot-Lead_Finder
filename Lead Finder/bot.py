@@ -140,7 +140,7 @@ MIN_DEX_LIQUIDITY_USD = float(os.getenv("MIN_DEX_LIQUIDITY_USD", "1500"))
 MAX_PROJECT_RAISED_M = float(os.getenv("MAX_PROJECT_RAISED_M", "0") or 0)
 # Сколько карточек максимум за цикл на источник. Поднято: раньше 25 резало
 # поток, даже когда подходящих было больше.
-MAX_LEADS_PER_SOURCE_PER_CYCLE = int(os.getenv("MAX_LEADS_PER_SOURCE_PER_CYCLE", "60"))
+MAX_LEADS_PER_SOURCE_PER_CYCLE = int(os.getenv("MAX_LEADS_PER_SOURCE_PER_CYCLE", "100"))
 
 BANNED_HR_CHANNELS = {
     "zarubezhom_jobs", "digital_rabota", "theyseeku", "normrabota", "workoo",
@@ -1817,8 +1817,12 @@ async def fetch_github_hiring(
 OPEN_APIS = [
     ("RemoteOK", "https://remoteok.com/api"),
     ("Arbeitnow", "https://www.arbeitnow.com/api/job-board-api"),
-    ("Jobicy", "https://jobicy.com/api/v2/remote-jobs?count=100&industry=design"),
-    ("Jobicy-dev", "https://jobicy.com/api/v2/remote-jobs?count=100&industry=programming"),
+    ("Jobicy-design", "https://jobicy.com/api/v2/remote-jobs?count=50&industry=design"),
+    ("Jobicy-dev", "https://jobicy.com/api/v2/remote-jobs?count=50&industry=programming"),
+    ("Jobicy-marketing", "https://jobicy.com/api/v2/remote-jobs?count=50&industry=marketing"),
+    ("Jobicy-web", "https://jobicy.com/api/v2/remote-jobs?count=50&industry=web"),
+    ("Himalayas", "https://himalayas.app/jobs/api?limit=100"),
+    ("Rework", "https://arbeitnow.com/api/job-board-api?page=2"),
 ]
 
 
@@ -2003,7 +2007,7 @@ class SeenStore:
 
     # Версия логики: при её смене память прошлых находок сбрасывается один раз,
     # чтобы после обновления фильтра пришли заявки, которые раньше отсекались.
-    LOGIC_VERSION = "10"
+    LOGIC_VERSION = "11"
 
     def __init__(self, db_path: Path):
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -2644,6 +2648,31 @@ REDDIT_KEYWORD_QUERIES = [
     ("memecoins", "website"), ("altcoin", "website"), ("SolanaMemeCoins", "website"),
     ("cryptojobs", "designer"), ("DeFi_Jobs", "web"),
     ("ecommerce", "shopify site"), ("Shopify", "developer needed"),
+    # ==== v3.0: массовое расширение поисков ====
+    ("forhire", "wordpress developer"), ("forhire", "elementor"),
+    ("forhire", "squarespace"), ("forhire", "wix"), ("forhire", "webflow developer"),
+    ("forhire", "framer developer"), ("forhire", "landing page design"),
+    ("forhire", "site redesign"), ("forhire", "ui designer"), ("forhire", "ux designer"),
+    ("DesignJobs", "landing page"), ("DesignJobs", "website redesign"),
+    ("DesignJobs", "wordpress"), ("DesignJobs", "web designer"),
+    ("hiring", "web designer"), ("hiring", "frontend"), ("hiring", "landing page"),
+    ("jobbit", "designer"), ("jobbit", "website"),
+    ("web_design", "hire designer"), ("web_design", "website needed"),
+    ("webdev", "hire"), ("webdev", "build a site"), ("webdev", "landing page"),
+    ("webdev", "wordpress site"), ("frontend", "hiring"), ("reactjs", "landing page"),
+    ("nextjs", "landing page"), ("Wordpress", "build my site"),
+    ("WordpressHelp", "hire"), ("shopify", "store setup"),
+    ("Entrepreneur", "need a website"), ("Entrepreneur", "web developer"),
+    ("startups", "need a website"), ("startups", "website builder"),
+    ("SaaS", "marketing site"), ("indiehackers", "website"),
+    ("smallbusiness", "website help"), ("smallbusiness", "web design"),
+    ("solana", "site"), ("SolanaDev", "landing"), ("Web3", "web design"),
+    ("CryptoMoonShots", "landing"), ("memecoins", "landing page"),
+    ("NFT", "web designer"), ("defi", "web design"),
+    ("cryptojobs", "web"), ("DeFi_Jobs", "designer"),
+    ("freelance", "web design"), ("freelance", "framer"),
+    ("freelance_forhire", "website"), ("slavelabour", "design"),
+    ("HireADesigner", "website"), ("web_design", "portfolio site"),
 ]
 
 # В этих сабреддитах пост уже по определению «ищу исполнителя»
@@ -2734,7 +2763,11 @@ async def fetch_reddit_arcticshift(
         f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&after={after_ts}&limit=50&sort=desc"
         for sub in REDDIT_SUBREDDITS
     ]
-    for sub, kw in REDDIT_KEYWORD_QUERIES:
+    # Лимит на число ключевых запросов за цикл (0 = все). Держим высоким:
+    # каждый запрос дешёвый, а покрытие растёт кратно.
+    _kw_limit = int(os.getenv("REDDIT_MAX_KEYWORD_QUERIES", "0"))
+    _kw_list = REDDIT_KEYWORD_QUERIES if _kw_limit <= 0 else REDDIT_KEYWORD_QUERIES[:_kw_limit]
+    for sub, kw in _kw_list:
         urls.append(
             "https://arctic-shift.photon-reddit.com/api/posts/search?"
             f"subreddit={sub}&after={after_ts}&query={urllib.parse.quote(kw)}&limit=50&sort=desc"
