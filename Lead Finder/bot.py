@@ -89,7 +89,15 @@ DEFAULT_TG_CHANNELS = (
     "landingpage_zakaz,zakazy_na_sayty,webdesign_orders,design_jobs_ru,"
     "hire_a_designer,webdev_jobs,crypto_design_jobs,smm_and_web,sitebuilders,"
     "framer_jobs,webflow_jobs,web3_dev_jobs,dizain_zakazy,web_studio_orders,"
-    "site_orders_ru,zakaz_landing,freelance_design_ru,crypto_web3_jobs"
+    "site_orders_ru,zakaz_landing,freelance_design_ru,crypto_web3_jobs,"
+    # доп. пул: фриланс-биржи и заказы (часть может не существовать — пропустим молча)
+    "freelancehunt_orders,kwork_zakazy,flru_orders,webdesign_zakazy,"
+    "designers_work,zakaz_na_sait,dizayn_zakazy,verstka_zakazy,"
+    "it_freelance_ru,web_freelance_ru,razrabotka_saitov_zakaz,freelance_jobs_ru,"
+    "kripta_zakazy,nft_zakazy,blockchain_zakazy,defi_zakazy,"
+    "web3_hiring,jobs_web3,crypto_job_board,token_zakazy,"
+    "frontend_zakazy,uiux_zakazy,mobile_zakazy,design_hiring,"
+    "freelance_work_ru,remote_jobs_ru,digital_zakazy,site_dev_orders"
 )
 
 DEFAULT_SUBREDDITS = (
@@ -102,7 +110,15 @@ DEFAULT_SUBREDDITS = (
     "Wordpress,WIX,squarespace,webhosting,smallbusinessowner,web_design_india,"
     "websitedesign,digital_marketing,web_design_help,web_development,ui_design,"
     "webdesigncompany,ShopifyeCommerce,entrepreneurideas,smallbiz,NoCode,"
-    "selfhosted,business,techstartups,productivity"
+    "selfhosted,business,techstartups,productivity,"
+    # доп. пул: где реально ищут исполнителей на сайт
+    "WebsiteDesign,hiring,jobbit,DesignJobsBoard,forhire_web,"
+    "web_design_jobs,frontend,reactjs,nextjs,WordpressHelp,"
+    "DigitalMarketing,SEO,linkbuilding,emailmarketing,"
+    "DeFi_Jobs,cryptojobs,NFTs,altcoin,SolanaMemeCoins,"
+    "memecoins,ethdev,BSCMoonShots,"
+    "agency,consulting,freelancers,WorkOnline,beermoney,"
+    "juststart,sidehustle,IMadeThis,alphaandbetausers"
 )
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -122,7 +138,9 @@ MIN_DEX_LIQUIDITY_USD = float(os.getenv("MIN_DEX_LIQUIDITY_USD", "1500"))
 # Отдельного ограничения «не брать крупные проекты» больше нет.
 # MAX_PROJECT_RAISED_M оставлен только для обратной совместимости с .env.
 MAX_PROJECT_RAISED_M = float(os.getenv("MAX_PROJECT_RAISED_M", "0") or 0)
-MAX_LEADS_PER_SOURCE_PER_CYCLE = int(os.getenv("MAX_LEADS_PER_SOURCE_PER_CYCLE", "25"))
+# Сколько карточек максимум за цикл на источник. Поднято: раньше 25 резало
+# поток, даже когда подходящих было больше.
+MAX_LEADS_PER_SOURCE_PER_CYCLE = int(os.getenv("MAX_LEADS_PER_SOURCE_PER_CYCLE", "60"))
 
 BANNED_HR_CHANNELS = {
     "zarubezhom_jobs", "digital_rabota", "theyseeku", "normrabota", "workoo",
@@ -561,6 +579,12 @@ BUY_INTENT_PATTERNS = [
     r"кто\s+(?:может|сделает|возьмется|возьмётся|умеет|делает)\s+(?:сделать|создать|сайт|лендинг)",
     # «нужен сайт», «нужен редизайн сайта», «нужна помощь с сайтом», «нужен дизайнер»...
     r"\bнуж\w*\b|\bнеобходим\w*\b|\bтребуется\b|\bпонадобится\b",
+    # «Anyone available to redesign…», «Bounty: build a landing page»,
+    # «Our site is outdated, looking to revamp» — реальные заказы, раньше терялись
+    r"\banyone\s+(?:available|interested|here)\b|\bavailable\s+to\s+(?:build|design|make)\b|"
+    r"\bbounty\b|\bpaid\s+(?:gig|work|project)\b|\bwill\s+pay\b|\bpaying\s+(?:well|in)\b|"
+    r"\b(?:looking|want|need)\s+to\s+(?:revamp|redesign|rebuild|refresh)\b|"
+    r"\b(?:site|website)\s+is\s+(?:outdated|old|dated|terrible|broken)\b",
     # просьбы порекомендовать исполнителя
     r"посоветуйте|порекомендуйте|порекомендуй|подскажите|рекомендуйте",
     # «кто может / кто делает / кто возьмётся»
@@ -1373,7 +1397,13 @@ async def _probe_domains(
             return f"https://{dom}"
         return None
 
-    results = await asyncio.gather(*(probe(d) for d in domains))
+    probe_sem = asyncio.Semaphore(int(os.getenv("DOMAIN_PROBE_CONCURRENCY", "40")))
+
+    async def _probe_limited(d: str) -> Optional[str]:
+        async with probe_sem:
+            return await probe(d)
+
+    results = await asyncio.gather(*(_probe_limited(d) for d in domains))
     for res in results:
         if res:
             return res
@@ -1510,7 +1540,7 @@ class SeenStore:
 
     # Версия логики: при её смене память прошлых находок сбрасывается один раз,
     # чтобы после обновления фильтра пришли заявки, которые раньше отсекались.
-    LOGIC_VERSION = "7"
+    LOGIC_VERSION = "8"
 
     def __init__(self, db_path: Path):
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -2139,6 +2169,18 @@ REDDIT_KEYWORD_QUERIES = [
     ("Entrepreneur", "web designer"), ("SaaS", "designer"), ("startups", "designer"),
     ("solana", "landing"), ("SolanaDev", "website"), ("Web3", "landing"),
     ("CryptoCurrency", "landing"), ("defi", "landing"), ("NFT", "landing"),
+    # шире по формулировкам
+    ("forhire", "website redesign"), ("forhire", "[hiring] designer"),
+    ("forhire", "landing page"), ("forhire", "developer needed"),
+    ("DesignJobs", "brand"), ("DesignJobs", "web"),
+    ("hiring", "designer"), ("hiring", "website"),
+    ("web_design", "looking for"), ("webdev", "need a website"),
+    ("startups", "website"), ("startups", "landing page"),
+    ("Entrepreneur", "landing page"), ("smallbusiness", "web designer"),
+    ("SaaS", "landing page"), ("indiehackers", "landing"),
+    ("memecoins", "website"), ("altcoin", "website"), ("SolanaMemeCoins", "website"),
+    ("cryptojobs", "designer"), ("DeFi_Jobs", "web"),
+    ("ecommerce", "shopify site"), ("Shopify", "developer needed"),
 ]
 
 # В этих сабреддитах пост уже по определению «ищу исполнителя»
@@ -2213,7 +2255,7 @@ def reddit_post_is_wanted(title: str, selftext: str, subreddit: str) -> bool:
 async def fetch_reddit_arcticshift(
     session: aiohttp.ClientSession, store: Optional["SeenStore"] = None
 ) -> Tuple[int, List[LeadItem]]:
-    sem = asyncio.Semaphore(6)
+    sem = asyncio.Semaphore(int(os.getenv("REDDIT_CONCURRENCY", "20")))
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)).timestamp()
     after_ts = int(cutoff_ts)
@@ -3044,6 +3086,10 @@ FILTER_CASES: List[Tuple[str, bool]] = [
     ("Мне нужен сайт для онлайн-школы, бюджет 50000 руб", True),
     ("Требуется сайт под ключ, пишите в ТГ", True),
     ("Looking for someone to build a landing page for my DeFi project, paying in USDT", True),
+    # ===== v2.7: реальные формулировки, которые раньше терялись =====
+    ("Anyone available to redesign our DeFi dashboard?", True),
+    ("Bounty: build a landing page for our token launch", True),
+    ("Our site is outdated, looking to revamp the whole thing", True),
     ("Need a website for my memecoin, dm me", True),
     ("Hi! I need a landing page for my token presale. Telegram only", True),
     ("Need a web designer for a SaaS landing page, pay in crypto", True),
@@ -3090,6 +3136,10 @@ FILTER_CASES: List[Tuple[str, bool]] = [
      "Android apps that can connect to either one and give me a better UI?", False),
     ("Can someone suggest a good crypto wallet app? I hate the web UIs", False),
     ("Looking for someone to build a landing page for my DeFi project, paying in USDT", True),
+    # ===== v2.7: реальные формулировки, которые раньше терялись =====
+    ("Anyone available to redesign our DeFi dashboard?", True),
+    ("Bounty: build a landing page for our token launch", True),
+    ("Our site is outdated, looking to revamp the whole thing", True),
     # ===== v2.5 (по логу): набор в команду/партнёры — не заказ сайта =====
     ("Looking for Long-Term Development Partners (US / EU). We're currently building a promising SaaS "
      "product and looking to expand our network by connecting with reliable, motivated professionals", False),
