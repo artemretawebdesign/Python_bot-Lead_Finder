@@ -707,6 +707,84 @@ class LeadItem:
     fingerprint: str = ""
 
 
+# =====================================================================
+# ЭТО ВАКАНСИЯ В ШТАТ, А НЕ ЗАКАЗ НА САЙТ
+# ---------------------------------------------------------------------
+# С бирж (RemoteOK, Arbeitnow, Jobicy, Rework, Himalayas) летели
+# «Senior Network Engineer», «B2B Marketing Manager», «End-of-Line
+# Robotics Engineer». Это найм в штат, а не «сделайте мне лендинг».
+# Проверяем ЗАГОЛОВОК первым делом: он почти всегда и есть название роли.
+# =====================================================================
+JOB_TITLE_RE = re.compile(
+    r"\b(?:senior|junior|lead|principal|staff|head\s+of|chief|sr\.?|jr\.?)\b|"
+    r"\b(?:engineer|engineering|developer\s+(?:ii|iii|iv)|architect|sysadmin|"
+    r"devops|sre|administrator|analyst|manager|director|specialist|consultant|"
+    r"coordinator|assistant|intern|internship|trainee|apprentice|"
+    r"accountant|bookkeeper|recruiter|talent|sales|account\s+executive|"
+    r"marketing|seo|copywriter|writer|editor|designer\s+ii|researcher|"
+    r"technician|mechanic|operator|driver|nurse|teacher|lawyer|paralegal)\b|"
+    # немецкие/европейские вакансии (m/w/d) — это всегда найм в штат
+    r"\(\s*m\s*/\s*[wfdx]\s*/\s*[wfdx]\s*\)|\bm\s*/\s*w\s*/\s*d\b|"
+    r"\b(?:ingenieur|entwickler|berater|leiter|mitarbeiter|referent)\b|"
+    r"\b(?:full[- ]?time|part[- ]?time|permanent|unbefristet|vollzeit|teilzeit)\b|"
+    r"\b(?:we\s+are\s+looking\s+for|wir\s+suchen|we\s+seek|we\s+need\s+an?\s+experienced)\b|"
+    r"\b(?:you\s+will|what\s+you'?ll\s+do|your\s+(?:tasks|responsibilities|profile)|"
+    r"requirements|qualifications|responsibilities|benefits|salary|equity|"
+    r"apply\s+(?:now|here|today)|job\s+description|job\s+type|vacancy|"
+    r"отклик\w*\s+на\s+вакансию)\b",
+    re.I,
+)
+
+# Слова, которые означают «мне нужен сайт», даже если рядом стоит «engineer».
+SITE_REQUEST_HINT_RE = re.compile(
+    r"\b(?:website|web\s*site|webpage|web\s*page|landing\s*page|one\s*page|"
+    r"webflow|framer|shopify|wordpress|tilda|wix|squarespace|elementor)\b|"
+    # «site» только как отдельное слово: «site-to-site VPN» и «website» — не в счёт
+    r"(?<![-\w])site(?![-\w])|"
+    r"\b(?:сайт|лендинг|редизайн)\w*",
+    re.I,
+)
+
+
+def looks_like_job_vacancy(title: str, body: str = "") -> bool:
+    """Заголовок — название роли («Senior Network Engineer»), а не заказ на сайт."""
+    t = (title or "").strip()
+    if not t:
+        return False
+    # короткий заголовок без слова «сайт» + признак должности = вакансия
+    if SITE_REQUEST_HINT_RE.search(t):
+        return False
+    if JOB_TITLE_RE.search(t):
+        return True
+    # «Senior Commercial & AI Solutions Partner» — должность без «engineer»
+    if len(t.split()) <= 8 and re.search(r"\b(?:senior|partner|officer|associate)\b", t, re.I):
+        return True
+    return False
+
+
+# =====================================================================
+# ЧЕЛОВЕК ПРОДАЁТ СВОИ УСЛУГИ, А НЕ ИЩЕТ ИСПОЛНИТЕЛЯ
+# ---------------------------------------------------------------------
+# «Подключу нейросеть к боту, сайту или чату за 4500 руб» — это фрилансер
+# предлагает себя. Слово «сайт» есть, поэтому раньше проходило.
+# =====================================================================
+SELLER_OFFER_RE = re.compile(
+    r"^\s*(?:подключу|сделаю|разработаю|создам|настрою|напишу|сверстаю|"
+    r"установлю|исправлю|ускорю|оживлю|соберу)\b|"
+    r"\b(?:под\s+ключ\s+от|цена\s*[:\-]|стоимость\s*[:\-]|прайс\s*[:\-]|"
+    r"beru\s+недорого|возьмусь|возьмусь\s+за|выполню|оказываю\s+услуги|"
+    r"предлагаю\s+услуги|мои\s+услуги|мой\s+прайс)\b|"
+    r"\b(?:i\s+(?:can|will)\s+(?:build|design|make|create|fix|set\s+up)\b)|"
+    r"\b(?:i\s+(?:build|design|create|develop|make)\s+(?:websites?|landings?|"
+    r"sites?|stores?)\b)|"
+    r"\b(?:hire\s+me|my\s+(?:portfolio|services|rates)|dm\s+me\s+for|"
+    r"contact\s+me\s+for\s+(?:a\s+)?(?:quote|price))\b|"
+    # «за 4500 руб» / «за $300» в заголовке предложения
+    r"\bза\s+\d[\d\s]*\s*(?:руб|₽|\$|usd|eur|евро)",
+    re.I,
+)
+
+
 def evaluate_website_lead(
     text: str,
     title: str = "",
@@ -748,6 +826,30 @@ def evaluate_website_lead(
     if HIRING_ROLE_RE.search(lower) and re.search(
         r"\b(?:is hiring|we're hiring|we are hiring|new role|job opening)\b", lower
     ):
+        return False, -100, []
+
+    # ===== ЗАГОЛОВОК = НАЗВАНИЕ ДОЛЖНОСТИ (Senior Network Engineer, m/w/d) =====
+    # Биржи (RemoteOK/Arbeitnow/Jobicy/Rework/Himalayas) присылали вакансии
+    # в штат: «Senior Network Engineer», «B2B Marketing Manager»,
+    # «End-of-Line Robotics Engineer». Заказчик сайта так не пишет.
+    if looks_like_job_vacancy(title, text):
+        return False, -100, []
+
+    # ===== ОПИСАНИЕ ВАКАНСИИ БЕЗ СЛОВА «САЙТ» В ЗАГОЛОВКЕ =====
+    # «Our client is looking for someone who can build and run networks…
+    #  Configure firewalls… Design and implement networks» — это найм в штат.
+    if not SITE_REQUEST_HINT_RE.search(combined) and re.search(
+        r"\b(?:our\s+client\s+is|we\s+are\s+seeking|we\s+seek|"
+        r"you\s+will\s+(?:set\s+up|design|configure|maintain|build\s+and\s+run)|"
+        r"what\s+you'?ll\s+do|your\s+(?:tasks|responsibilities|profile)|"
+        r"requirements|qualifications|benefits|salary\s+range)\b|"
+        r"\b(?:wir\s+suchen|ihre\s+aufgaben|ihr\s+profil)\b",
+        lower,
+    ):
+        return False, -100, []
+
+    # ===== ЧЕЛОВЕК ПРОДАЁТ УСЛУГИ: «Подключу нейросеть к сайту за 4500 руб» =====
+    if SELLER_OFFER_RE.search(f"{title}\n{text}"[:600]):
         return False, -100, []
 
     # ===== ТОЛЬКО АКТУАЛЬНОЕ: старое объявление не присылаем =====
@@ -1867,6 +1969,40 @@ OPEN_APIS = [
 ]
 
 
+_HTML_TAG_RE = re.compile(r"<\s*/?\s*[a-zA-Z][^<>]{0,200}>")
+_HTML_ENTITY_MAP = {
+    "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'",
+    "&apos;": "'", "&nbsp;": " ", "&mdash;": "—", "&ndash;": "–",
+    "&rsquo;": "’", "&lsquo;": "‘", "&ldquo;": "“", "&rdquo;": "”", "&hellip;": "…",
+}
+
+
+def clean_html(text: str) -> str:
+    """Убирает разметку из описаний вакансий.
+
+    Биржи отдают HTML прямо в поле description, и в Telegram приезжало
+    «<p style=text-align:start><strong>Senior Network Engineer</strong>».
+    """
+    if not text:
+        return ""
+    t = str(text)
+    # переносы строк до вырезания тегов, иначе «</p><p>» склеит слова
+    t = re.sub(r"<\s*br\s*/?\s*>", "\n", t, flags=re.I)
+    t = re.sub(r"</\s*(?:p|div|li|tr|h[1-6])\s*>", "\n", t, flags=re.I)
+    t = re.sub(r"<\s*li\b[^<>]*>", "• ", t, flags=re.I)
+    t = _HTML_TAG_RE.sub(" ", t)
+    for ent, ch in _HTML_ENTITY_MAP.items():
+        t = t.replace(ent, ch)
+    t = re.sub(r"&#(\d{2,5});", lambda m: chr(int(m.group(1))) if int(m.group(1)) < 0x10000 else "", t)
+    # бывает ДВОЙНОЕ экранирование (&lt;p&gt;): после раскодирования снова теги
+    if "<" in t:
+        t = _HTML_TAG_RE.sub(" ", t)
+    t = t.replace("\xa0", " ")
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    return t.strip()
+
+
 def _json_jobs(payload) -> List[dict]:
     """Приводит ответ разных бирж к единому виду."""
     out: List[dict] = []
@@ -1880,8 +2016,10 @@ def _json_jobs(payload) -> List[dict]:
         if not isinstance(it, dict):
             continue
         out.append({
-            "title": str(it.get("position") or it.get("title") or it.get("job_title") or ""),
-            "desc": str(it.get("description") or it.get("jobDescription") or it.get("excerpt") or ""),
+            "title": clean_html(str(it.get("position") or it.get("title")
+                                    or it.get("job_title") or "")),
+            "desc": clean_html(str(it.get("description") or it.get("jobDescription")
+                                   or it.get("excerpt") or "")),
             "url": str(it.get("url") or it.get("job_url") or it.get("apply_url") or it.get("slug") or ""),
             "company": str(it.get("company") or it.get("company_name") or it.get("companyName")
                            or it.get("employer_name") or ""),
@@ -2191,7 +2329,7 @@ class SeenStore:
 
     # Версия логики: при её смене память прошлых находок сбрасывается один раз,
     # чтобы после обновления фильтра пришли заявки, которые раньше отсекались.
-    LOGIC_VERSION = "14"
+    LOGIC_VERSION = "15"
 
     def __init__(self, db_path: Path):
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -2395,8 +2533,10 @@ def format_telegram_html(lead: LeadItem) -> str:
     if lead.site_status:
         header_lines.append(f"🔎 <b>Проверка сайта:</b> {html.escape(smart_trim(lead.site_status, 300))}")
 
-    title_clean = lead.title.strip()
-    body_clean = lead.body.strip()
+    # Чистим HTML на выходе тоже: биржи отдают разметку в описании,
+    # и в Telegram приезжало «</p><p><strong>Join our team».
+    title_clean = clean_html(lead.title).strip()
+    body_clean = clean_html(lead.body).strip()
     if title_clean and not body_clean.lower().startswith(title_clean.lower()[:40]):
         header_lines.append(f"\n📌 <b>{html.escape(smart_trim(title_clean, 240))}</b>")
 
@@ -2431,7 +2571,7 @@ def _console_lead(lead: LeadItem) -> None:
         print(f"Проверка сайта     : {lead.site_status}")
     if lead.title:
         print(f"Заголовок          : {smart_trim(lead.title, 200)}")
-    print(f"Текст              : {smart_trim(lead.body, 400)}")
+    print(f"Текст              : {smart_trim(clean_html(lead.body), 400)}")
     if lead.published:
         print(f"Опубликовано       : {lead.published:%d.%m.%Y}")
     print(f"Контакт            : {lead.contact}")
@@ -3842,6 +3982,16 @@ FILTER_CASES: List[Tuple[str, bool]] = [
     ("Need a waitlist page designed in Framer", True),
     ("Need a 1-page site, quick job, paying", True),
     ("Developer wanted for Shopify store", True),
+    # --- v3.5: вакансии в штат и продавцы услуг не должны проходить ---
+    ("Our client is looking for someone who can build and run networks. "
+     "Set up, run and troubleshoot site-to-site VPNs. Configure firewalls.", False),
+    ("Yopeso has been developing software products for 20 years with 300 employees. "
+     "We value authenticity, curiosity and ambition.", False),
+    ("Du bist verantwortlich für die Leadgenerierung im B2B Bereich für Shopify Kunden.", False),
+    ("We are looking for an engineer to design robotic systems. PLC programming.", False),
+    ("Подключу нейросеть к боту, сайту или чату поддержки за 4500 руб. "
+     "Сделаю ИИ-ассистента, который отвечает клиентам.", False),
+    ("Сделаю лендинг под ключ за 15000 руб. Верстка, адаптив.", False),
     # --- v3.2: это НЕ заказ сайта, не должно проходить ---
     ("Need a one page resume template", False),
     ("What's the best website builder?", False),
@@ -3941,6 +4091,40 @@ def run_offline_selftest() -> int:
         if ok != expected:
             fails += 1
         print(f"[{mark}] {'PASS' if ok else 'skip'} {fit:>3}% | {text[:72]}")
+
+    print("\n--- Вакансия в штат или заказ на сайт (по заголовку) ---")
+    job_cases = [
+        ("Senior Network Engineer", True),
+        ("B2B Marketing Manager (m/w/d)", True),
+        ("End-of-Line Robotics Engineer", True),
+        ("Senior Commercial & AI Solutions Partner", True),
+        ("Product Designer II", True),
+        ("Need a landing page for my SaaS", False),
+        ("Website designer needed for my coffee shop", False),
+        ("Нужен лендинг под Web3 проект", False),
+        ("Hiring a web designer", False),
+    ]
+    for title, is_job in job_cases:
+        got = looks_like_job_vacancy(title)
+        mark = "OK  " if got == is_job else "FAIL"
+        if got != is_job:
+            fails += 1
+        print(f"[{mark}] {'вакансия ' if got else 'заказ    '} | {title[:50]}")
+
+    print("\n--- Чистка HTML из описаний бирж ---")
+    html_cases = [
+        ("<p style=\"text-align:start\"><strong>Join our team</strong></p>", "Join our team"),
+        ("<ul><li>Set up VPNs</li></ul>", "Set up VPNs"),
+        ("&lt;p&gt;Hello&amp;world", "Hello&world"),
+        ("Plain text stays", "Plain text stays"),
+    ]
+    for raw, must_contain in html_cases:
+        got = clean_html(raw)
+        ok_case = must_contain.split("&")[0] in got and "<" not in got and "&lt;" not in got
+        mark = "OK  " if ok_case else "FAIL"
+        if not ok_case:
+            fails += 1
+        print(f"[{mark}] {raw[:40]!r} -> {got[:40]!r}")
 
     print("\n--- Discord: какие каналы читать ---")
     ch_cases = [
